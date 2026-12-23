@@ -1,0 +1,62 @@
+# Секреты и учётные данные
+.env
+.env.*
+*.local
+*.local.*
+secrets/
+secrets.*
+*.pem
+*.key
+*.p12
+*.pfx
+auth.json
+credentials.json
+cookies.json
+token*.json
+*.secret
+
+# Локальное состояние harness, отчёты и кэши
+.gigatool/
+.multitool/
+.opencode/
+.codex/
+.agent-bridge/
+reports/
+*.sqlite
+*.sqlite3
+*.db
+*.db-wal
+*.db-shm
+*.pid
+*.lock
+state/
+.cache/
+
+# Временные файлы и логи
+tmp/
+temp/
+*.tmp
+*.temp
+*.bak
+*.swp
+*.swo
+*~
+*.log
+logs/
+
+# Зависимости и артефакты сборки
+node_modules/
+dist/
+build/
+out/
+.venv/
+venv/
+__pycache__/
+*.pyc
+
+# ОС и редакторы
+.DS_Store
+Thumbs.db
+desktop.ini
+.idea/
+.vscode/

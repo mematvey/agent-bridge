@@ -1,0 +1,108 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    outputs:
+      archive: ${{ steps.package.outputs.archive }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.x
+      - name: Validate tag and package source
+        id: package
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(node -p 'require("./package.json").version')
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ || "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "Release tag must match the package version: v$version" >&2
+            exit 1
+          fi
+          node -e 'const p=require("./package.json"); const l=require("./package-lock.json"); if(l.version!==p.version || l.packages?.[""].version!==p.version) throw new Error("package-lock.json version mismatch")'
+
+          commit=$(git rev-parse "${GITHUB_REF}^{commit}")
+          git fetch --no-tags origin refs/heads/main:refs/remotes/origin/main
+          if ! git merge-base --is-ancestor "$commit" refs/remotes/origin/main; then
+            echo "Release tag must point to a commit on main" >&2
+            exit 1
+          fi
+
+          archive="agent-bridge-${version}.zip"
+          mkdir -p dist
+          git archive --format=zip --prefix="agent-bridge-${version}/" --output="dist/$archive" "$commit"
+          (cd dist && sha256sum "$archive" > "$archive.sha256")
+          echo "archive=$archive" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-package
+          path: dist/
+          if-no-files-found: error
+
+  test:
+    needs: package
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        node-version: [20.x, 22.x]
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-package
+          path: dist
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node-version }}
+      - name: Verify and test the release archive
+        shell: pwsh
+        env:
+          ARCHIVE: ${{ needs.package.outputs.archive }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $archive = Join-Path dist $env:ARCHIVE
+          $expected = ((Get-Content -LiteralPath "$archive.sha256" -Raw).Trim() -split '\s+')[0]
+          $actual = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash
+          if ($actual -ine $expected) { throw 'Release archive checksum mismatch' }
+          Expand-Archive -LiteralPath $archive -DestinationPath extracted
+          Set-Location (Join-Path extracted ([System.IO.Path]::GetFileNameWithoutExtension($env:ARCHIVE)))
+          npm ci
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npm test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+  publish:
+    needs: [package, test]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-package
+          path: dist
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          ARCHIVE: ${{ needs.package.outputs.archive }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          (cd dist && sha256sum --check "$ARCHIVE.sha256")
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "Agent Bridge $GITHUB_REF_NAME" --generate-notes "dist/$ARCHIVE" "dist/$ARCHIVE.sha256"

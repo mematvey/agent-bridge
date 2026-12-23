@@ -1,0 +1,28 @@
+# Changelog
+
+All notable changes to Agent Bridge are documented in this file. The format follows the spirit of [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); release dates are added only when a release is published.
+
+## [0.1.0] - Unreleased
+
+### Added
+
+- Local HTTP/SSE event service on `127.0.0.1:47821` with bearer-token authentication and loopback-only binding.
+- MultiTool plugin for SSE task delivery through `promptAsync`, including fresh session creation.
+- `agent-bridge` CLI with manual `start`/`status`/`stop`, project and session routes, task submission, result submission, notification retry, and Codex daemon lifecycle commands.
+- MCP server for Codex with project/route management, session creation, task submission, result inspection, and notification retry tools.
+- Per-task model override and `medium`/`high`/`max` effort selection, including MultiTool Fast and the experimental `GigaChat-4-MoA` team mode with `ultraMode`.
+- Paperclip HTTP adapter with multi-agent routing, loopback-only endpoints, per-agent credentials outside `routes.json`, and delivery status reporting.
+- Codex daemon lifecycle management with `auto`/`manual`/`external` ownership, safe helper cleanup, `pendingHelperCleanup`, and `daemon recover`.
+- Targeted, asynchronous Windows Codex availability checks with bounded retry; unverified availability is reported as `deferred`/`availability_unverified` without calling `codex queue`.
+- Result delivery through `codex queue --resume` with explicit `delivered`, `queued`, `deferred`, `uncertain`, and `failed` notification states and manual `retry-notification`.
+- Windows install script for a per-user `agent-bridge` command and idempotent MultiTool plugin provisioning.
+- Example configuration templates, Codex skill, and a manually merged `AGENTS.md` snippet under `examples/`.
+- Automated tests using isolated temporary state, plus GitHub Actions CI on Windows with Node.js 20.x and 22.x.
+- Tag-triggered release workflow with version and main-branch checks, reproducible source archives, SHA256 checksums, and tests of the extracted release before publication.
+
+### Known limitations
+
+- Windows only.
+- OpenCode integration is a future goal and is not currently supported.
+- MoA support is experimental and requires explicit selection.
+- Delivery is not guaranteed to be exactly-once; uncertain or deferred notifications require manual recovery.

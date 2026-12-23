@@ -1,0 +1,15 @@
+{
+  "plugin": [
+    [
+      "<path-to-agent-bridge>\\src\\plugin\\agent-bridge-plugin.mjs",
+      {
+        "serviceUrl": "http://127.0.0.1:47821",
+        "model": {
+          "providerID": "deepseek",
+          "modelID": "deepseek-v4.1-flash"
+        },
+        "variant": "high"
+      }
+    ]
+  ]
+}

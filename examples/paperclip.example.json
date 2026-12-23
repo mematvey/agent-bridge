@@ -1,0 +1,9 @@
+{
+  "agentId": "<paperclip-agent-id>",
+  "companyId": "<paperclip-company-id>",
+  "projectId": "<paperclip-project-id>",
+  "session": "ses_<multitool-session-id>",
+  "project": "C:\\work\\my-project",
+  "webhookToken": "<generate-a-long-random-token>",
+  "apiKey": "<paperclip-api-key>"
+}

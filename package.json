@@ -1,0 +1,30 @@
+{
+  "name": "agent-bridge",
+  "version": "0.1.0",
+  "description": "Local loopback bridge between MultiTool, Codex and Paperclip for delegated tasks and results",
+  "license": "Apache-2.0",
+  "type": "module",
+  "keywords": [
+    "multitool",
+    "codex",
+    "paperclip",
+    "mcp",
+    "automation",
+    "windows"
+  ],
+  "scripts": {
+    "service": "node src/service/event-service.mjs",
+    "publish": "node src/cli/publish-event.mjs",
+    "paperclip-adapter": "node src/adapter/paperclip-adapter.mjs",
+    "mcp": "node src/mcp/server.mjs",
+    "bridge": "node src/cli/agent-bridge.mjs",
+    "test": "node --test"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "1.32.3",
+    "zod": "4.6.7"
+  }
+}
