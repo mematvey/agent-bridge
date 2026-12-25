@@ -53,6 +53,30 @@ The plugin model is the default. A task may override it with `providerID/modelID
 
 Model availability, quota, and provider behavior are controlled by MultiTool and its backends; Agent Bridge does not guarantee them.
 
+## Session confirmation mode (new sessions only)
+
+Facts verified against the installed MultiTool desktop application and its SDK surface:
+
+- MultiTool defines session-level `ChatLevel = strict | balanced | permissive` and accepts optional `chatSecurityLevel` in the `session.create` request body. The server applies it only when creating a new session (and returns it on the created session); it is not a `promptAsync` parameter.
+- `session.update` can change an existing chat's level, but Agent Bridge never calls it. Existing MultiTool sessions are never modified.
+- The `permission` object in `opencode.json` is a separate global permission configuration and is not equivalent to `chatSecurityLevel`. Agent Bridge does not read or write global permissions or `opencode.json`.
+- MultiTool has no persistent config key for a default `chatSecurityLevel`; its UI composer draft level is transient and resets per session/directory. Agent Bridge therefore keeps its own persistent default in `<stateDir>/session-access.json` and applies it only when creating new sessions through Agent Bridge.
+
+Agent Bridge exposes two modes for new sessions:
+
+- `normal` (default) — omit `chatSecurityLevel`; preserves previous MultiTool/plugin behavior.
+- `allow-all` — explicitly send `chatSecurityLevel: "permissive"` for that new session only.
+
+Priority for a new session: explicit per-call `accessMode` (`normal` or `allow-all`) → persistent Agent Bridge default → `normal`. The persistent default is managed with `agent-bridge session-access get|set|clear` (or MCP `get_session_access_default` / `set_session_access_default` / `clear_session_access_default`); clearing restores `normal`.
+
+Fail-closed behavior before a task is sent:
+
+- The plugin advertises the `session-access` capability on SSE. If a requested `allow-all` needs that capability and the connected plugin does not advertise it, the service refuses the session request before publishing `session.create`.
+- The plugin passes `chatSecurityLevel` to `client.session.create` and verifies that the created session reports the requested level. If the SDK/server does not apply it, the plugin reports failure and the CLI/MCP does not create or send a task. No route is registered for the failed session request.
+- `accessMode=allow-all` is refused for an existing `--session` / explicit session argument, both in CLI/MCP validation and in the service `/tasks` API. A persistent default does not affect existing sessions.
+
+Known limitation: if a MultiTool server silently accepted `session.create` but ignored `chatSecurityLevel`, the plugin detects the missing reported level and refuses to register the route or send the task; the orphan MultiTool session may remain in MultiTool. Agent Bridge cannot delete it through the supported API.
+
 ## Codex daemon ownership
 
 The manager uses the full npm Codex CLI at `%LOCALAPPDATA%\AgentBridge\codex-cli\node_modules\.bin\codex.cmd` (override: `AGENT_BRIDGE_CODEX_CLI`) and the same `CODEX_HOME` as Codex Desktop. It verifies readiness with both the control socket and `app-server daemon version`.

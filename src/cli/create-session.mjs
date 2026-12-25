@@ -1,4 +1,5 @@
 import { readLocalToken } from "../shared/auth.mjs";
+import { ACCESS_MODES, isValidAccessMode } from "../shared/session-access.mjs";
 
 function parseArgs(argv) {
   const args = {};
@@ -43,6 +44,11 @@ tokens and does not require an existing session.
 Options:
   --project <path>          registered working tree directory (required)
   --title <text>            chat title (default: "New chat")
+  --access-mode <mode>      confirmation mode for the NEW session:
+                            normal (default behavior) | allow-all (explicit full access,
+                            MultiTool chatSecurityLevel=permissive for this session only).
+                            Omit to use the persistent agent-bridge default (if set).
+                            Existing sessions are never modified.
   --url <url>               event service url (default http://127.0.0.1:47821)
   --token <token>           bearer token (default from local state token file)
   --token-file <path>       local token file
@@ -72,6 +78,14 @@ export async function createSession(args, { fetchImpl = fetch } = {}) {
     return { ok: false, error: "--project is required" };
   }
 
+  let accessMode;
+  if (args["access-mode"] !== undefined) {
+    if (!isValidAccessMode(args["access-mode"])) {
+      return { ok: false, error: `--access-mode must be one of: ${ACCESS_MODES.join(", ")}` };
+    }
+    accessMode = args["access-mode"];
+  }
+
   const token = args.token ?? process.env.AGENT_BRIDGE_TOKEN ?? readLocalToken({
     tokenFile: args["token-file"],
     projectDir: args.project
@@ -82,6 +96,7 @@ export async function createSession(args, { fetchImpl = fetch } = {}) {
   const waitMs = Number.parseInt(args["wait-ms"] ?? "30000", 10);
   const body = { project: args.project.trim(), title: typeof args.title === "string" && args.title.trim() ? args.title.trim() : "New chat" };
 
+  if (accessMode) body.accessMode = accessMode;
   if (typeof args["idempotency-key"] === "string") body.idempotencyKey = args["idempotency-key"];
 
   let created;
@@ -119,10 +134,33 @@ export async function createSession(args, { fetchImpl = fetch } = {}) {
     return { ok: false, error: error instanceof Error ? error.message : String(error), requestId: created.requestId, uncertain: true };
   }
 
-  const base = { requestId: created.requestId, reused: Boolean(created.reused ?? created.reused), eventId: created.eventId ?? null };
+  const base = {
+    requestId: created.requestId,
+    reused: Boolean(created.reused ?? created.reused),
+    eventId: created.eventId ?? null,
+    accessMode: settled?.accessMode ?? created?.accessMode ?? "normal",
+    accessSource: settled?.accessSource ?? created?.accessSource ?? "default",
+    chatSecurityLevel: settled ? (settled.chatSecurityLevel ?? null) : (created?.chatSecurityLevel ?? null)
+  };
 
   if (settled?.status === "created" && settled.sessionID) {
-    return { ok: true, ...base, status: "created", sessionID: settled.sessionID, project: settled.project, title: settled.title };
+    if (base.accessMode === "allow-all" && base.chatSecurityLevel !== "permissive") {
+      return {
+        ok: false,
+        ...base,
+        status: "failed",
+        error: "MultiTool did not apply chatSecurityLevel=permissive for allow-all; session not accepted"
+      };
+    }
+
+    return {
+      ok: true,
+      ...base,
+      status: "created",
+      sessionID: settled.sessionID,
+      project: settled.project,
+      title: settled.title
+    };
   }
 
   if (settled?.status === "failed") {
@@ -147,7 +185,12 @@ async function main() {
   const result = await createSession(args);
 
   if (args.json) console.log(JSON.stringify(result, null, 2));
-  else if (result.ok) console.log(`Created session ${result.sessionID} in ${result.project} (request=${result.requestId})`);
+  else if (result.ok)
+    console.log(
+      `Created session ${result.sessionID} in ${result.project} (request=${result.requestId}, access=${result.accessMode}${
+        result.chatSecurityLevel ? `/${result.chatSecurityLevel}` : ""
+      })`
+    );
   else console.error(result.error ?? "session create failed");
 
   process.exitCode = result.ok ? 0 : 1;

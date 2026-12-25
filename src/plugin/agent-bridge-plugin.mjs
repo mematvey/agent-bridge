@@ -5,6 +5,11 @@ import { isLoopbackUrl, postJson } from "../shared/http.mjs";
 import path from "node:path";
 import { readLocalToken, resolveTokenFile } from "../shared/auth.mjs";
 import { DEFAULT_EFFORT, isValidEffort, parseModel } from "../shared/task-contract.mjs";
+import {
+  SESSION_ACCESS_CAPABILITY,
+  accessModeToChatSecurityLevel,
+  isValidAccessMode
+} from "../shared/session-access.mjs";
 
 export const DEFAULT_SERVICE_URL = "http://127.0.0.1:47821";
 const DEFAULT_RECONNECT_BASE_MS = 500;
@@ -39,6 +44,11 @@ export function normalizeDirectory(value) {
 
 export function subscribeToEvents(options) {
   const { serviceUrl, onEvent, onStatus, logger = console, authToken = null, getToken = null, directory = null } = options;
+  const capabilities = Array.isArray(options.capabilities)
+    ? options.capabilities.filter((value) => typeof value === "string" && value.trim()).map((value) => value.trim())
+    : typeof options.capabilities === "string" && options.capabilities.trim()
+      ? options.capabilities.split(",").map((value) => value.trim()).filter(Boolean)
+      : [];
   const baseMs = Number.isFinite(options.reconnectBaseMs) ? Math.max(10, options.reconnectBaseMs) : DEFAULT_RECONNECT_BASE_MS;
   const maxMs = Number.isFinite(options.reconnectMaxMs)
     ? Math.max(baseMs, options.reconnectMaxMs)
@@ -101,6 +111,7 @@ export function subscribeToEvents(options) {
     }
 
     if (directory) target.searchParams.set("directory", directory);
+    if (capabilities.length > 0) target.searchParams.set("capabilities", capabilities.join(","));
     if (hasCursor) target.searchParams.set("since", String(lastSeq));
 
     const transport = target.protocol === "https:" ? https : http;
@@ -304,6 +315,33 @@ export async function deliverEvent(client, event, { serviceUrl, logger = console
   return record;
 }
 
+function resolveEventAccess(event) {
+  if (event.accessMode !== undefined) {
+    if (!isValidAccessMode(event.accessMode)) {
+      return { error: `unsupported accessMode: ${String(event.accessMode).slice(0, 120)}` };
+    }
+
+    const chatSecurityLevel = accessModeToChatSecurityLevel(event.accessMode);
+    if (event.chatSecurityLevel !== undefined && event.chatSecurityLevel !== chatSecurityLevel) {
+      return {
+        error: `accessMode=${event.accessMode} conflicts with chatSecurityLevel=${String(event.chatSecurityLevel).slice(0, 120)}`
+      };
+    }
+
+    return { mode: event.accessMode, chatSecurityLevel };
+  }
+
+  if (event.chatSecurityLevel !== undefined) {
+    if (event.chatSecurityLevel !== "permissive") {
+      return { error: `unsupported chatSecurityLevel: ${String(event.chatSecurityLevel).slice(0, 120)}` };
+    }
+
+    return { mode: "allow-all", chatSecurityLevel: "permissive" };
+  }
+
+  return { mode: "normal", chatSecurityLevel: undefined };
+}
+
 export function createSessionCreateHandler({ client, directory, serviceUrl, logger = console, authToken = null, getToken = null }) {
   const normalizedDirectory = normalizeDirectory(directory);
   const seen = new Set();
@@ -340,14 +378,19 @@ export function createSessionCreateHandler({ client, directory, serviceUrl, logg
 
     const startedAt = Date.now();
     let result;
+    const access = resolveEventAccess(event);
 
-    if (!client?.session || typeof client.session.create !== "function") {
+    if (access.error) {
+      result = { status: "failed", detail: access.error.slice(0, 4000) };
+    } else if (!client?.session || typeof client.session.create !== "function") {
       result = { status: "failed", detail: "unsupported SDK: client.session.create is not available" };
     } else {
       try {
         const title = typeof event.title === "string" && event.title.trim() ? event.title.trim() : "New chat";
+        const body = { title };
+        if (access.chatSecurityLevel) body.chatSecurityLevel = access.chatSecurityLevel;
         const response = await client.session.create({
-          body: { title },
+          body,
           query: { directory: event.directory },
           throwOnError: true
         });
@@ -363,10 +406,20 @@ export function createSessionCreateHandler({ client, directory, serviceUrl, logg
           throw new Error("SDK session.create returned no valid session id");
         }
 
+        if (access.chatSecurityLevel && payload?.chatSecurityLevel !== access.chatSecurityLevel) {
+          throw new Error(
+            `MultiTool SDK session.create did not apply chatSecurityLevel=${access.chatSecurityLevel} (reported: ${
+              payload?.chatSecurityLevel ?? "none"
+            }); refusing to treat the session as allow-all`
+          );
+        }
+
         result = {
           status: "created",
           sessionID,
           title,
+          accessMode: access.mode,
+          ...(access.chatSecurityLevel ? { chatSecurityLevel: access.chatSecurityLevel } : {}),
           ...(Number.isInteger(response?.response?.status) ? { responseStatus: response.response.status } : {})
         };
       } catch (error) {
@@ -485,6 +538,7 @@ export function createAgentBridge(input, options = {}, deps = {}) {
     serviceUrl,
     authToken,
     getToken,
+    capabilities: [SESSION_ACCESS_CAPABILITY],
     directory: input.directory ?? input.worktree ?? null,
     onEvent: (payload, message) => {
       if (payload?.type === "session.create") return sessionHandler.handleEvent(payload);

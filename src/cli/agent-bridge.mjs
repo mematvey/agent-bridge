@@ -70,6 +70,7 @@ Manual-only commands (no Windows autostart):
   submit-result      Submit task result (alias: submit) from any cwd
   submit-task        Submit a new task to MultiTool (--new-session creates a fresh session first)
   create-session     Create a new empty MultiTool chat in a registered project
+  session-access     Get/set/clear the persistent default confirmation mode for future new sessions
   retry-notification Retry Codex result delivery for completed task with failed/deferred notification
   help               Show this help
 
@@ -127,6 +128,7 @@ export async function runCommand(argv, options = {}) {
     submit: path.join(ROOT, "src", "cli", "submit-result.mjs"),
     "submit-task": path.join(ROOT, "src", "cli", "submit-task.mjs"),
     "create-session": path.join(ROOT, "src", "cli", "create-session.mjs"),
+    "session-access": path.join(ROOT, "src", "cli", "session-access.mjs"),
     "register-project": path.join(ROOT, "src", "cli", "register-project.mjs"),
     "retry-notification": path.join(ROOT, "src", "cli", "retry-notification.mjs")
   };
