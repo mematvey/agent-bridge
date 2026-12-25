@@ -27,11 +27,21 @@ The local HTTP/SSE contract between harness clients, MultiTool, Codex, and the e
 ## HTTP contract
 
 - `GET /health` — public health response.
-- `POST /tasks` — requires `targetSession` and `project`; `idempotencyKey` provides idempotency. Optional `model` (`providerID/modelID`) and `effort` (`medium`, `high`, `max`) are stored in the task and wake event. Without `model`, the plugin model is used. Returns `202`/`200 reused` with `taskId`, `eventId`, `seq`, and `resultReceipt`.
+- `POST /tasks` — requires `targetSession` and `project`; `idempotencyKey` provides idempotency. Optional `model` (`providerID/modelID`) and `effort` (`medium`, `high`, `max`) are stored in the task and wake event. Optional `accessMode` (`normal` | `allow-all`): `normal` is a no-op for an existing session; `allow-all` requires `newSession: true` AND a `targetSession` actually created through `/session-requests` with `allow-all`, otherwise the request returns `409` before a task is created (existing/unknown sessions are never modified). Without `model`, the plugin model is used. Returns `202`/`200 reused` with `taskId`, `eventId`, `seq`, `accessMode`, `chatSecurityLevel`, and `resultReceipt`.
+- `POST /session-requests` — creates a new MultiTool session through the connected plugin. Optional `accessMode` (`normal` | `allow-all`, omitted = persistent Agent Bridge default or `normal`). Response includes `accessMode`, `accessSource` (`explicit` | `persistent` | `default`), and `chatSecurityLevel` (`permissive` for `allow-all`, otherwise `null`). `allow-all` requires a connected plugin advertising the `session-access` capability; otherwise the request fails with `409` before any event is published. Reusing an idempotency key with a different effective mode returns `409`.
+- `GET /session-requests/:requestId` — session request status plus effective `accessMode`, `accessSource`, and `chatSecurityLevel`.
+- `GET /events` — SSE stream; accepts `since`, `sessionID`, `directory`, and `capabilities` (or `X-Agent-Bridge-Capabilities`). The current plugin advertises `capabilities=session-access` and performs `client.session.create({ body: { title, chatSecurityLevel? }, query: { directory } })`, verifying that the created session reports the requested `chatSecurityLevel` before reporting success.
 - `GET /tasks/:taskId` — task record, `wakeDeliveryStatus`, `notificationStatus`, and result.
 - `POST /tasks/:taskId/result` — requires `X-Task-Receipt`. An identical retry returns `200 duplicate:true`; a conflict returns `409`; an invalid receipt or foreign `deliveryId` returns `403`. The persisted result includes `taskId`.
 - `GET /tasks/:taskId/result` — `{ taskId, status, settled, result }`; `waitMs` enables bounded waiting.
-- `GET /events` — SSE stream; accepts `since`, `sessionID`, and `directory`. During replay (`since`), task events are filtered by session/directory and only `queued` tasks are replayed; already `accepted` tasks are not resent.
+
+Session confirmation mode (verified against installed MultiTool: `ChatLevel` is `strict | balanced | permissive`; `session.create` accepts `chatSecurityLevel` and applies it to the new session only; `permission` in `opencode.json` is a separate global setting; existing sessions are never modified):
+
+- `normal` omits `chatSecurityLevel` (previous behavior); `allow-all` sends `permissive` for that new session only.
+- Priority: explicit per-call `accessMode` → persistent Agent Bridge default stored in `<stateDir>/session-access.json` → `normal`.
+- `accessMode=allow-all` is refused for existing sessions before a task is sent; a persistent default applies only to new sessions created through Agent Bridge.
+- Persistent default commands: `agent-bridge session-access get`, `agent-bridge session-access set allow-all`, `agent-bridge session-access clear` (`set normal` also clears). MCP tools: `get_session_access_default`, `set_session_access_default`, `clear_session_access_default`.
+- `create-session` and `submit-task --new-session` accept `--access-mode normal|allow-all`; MCP `create_session` and `submit_task` accept `access_mode`.
 
 ## CLI
 

@@ -3,6 +3,7 @@ import { loadRoutes, normalizeRoute, registerRoute } from "../shared/routes.mjs"
 import { resolveStateDir, sameDirectory } from "../shared/state.mjs";
 import { validateThreadId } from "../shared/routes.mjs";
 import { EFFORTS, isValidEffort, isValidModel } from "../shared/task-contract.mjs";
+import { ACCESS_MODES, isValidAccessMode } from "../shared/session-access.mjs";
 import { createSession } from "./create-session.mjs";
 
 function parseArgs(argv) {
@@ -51,6 +52,11 @@ Options:
                            task is already active in this working tree
   --title <text>           title for --new-session (default "New chat")
   --effort <level>         reasoning effort: medium | high | max (optional; default high)
+  --access-mode <mode>     confirmation mode for the NEW session with --new-session:
+                           normal (default behavior) | allow-all (explicit full access,
+                           MultiTool chatSecurityLevel=permissive for this session only).
+                           Omit to use the persistent agent-bridge default (if set).
+                           --access-mode allow-all is refused for an existing --session.
   --model <provider/model> optional per-task model override, e.g. deepseek/multitool-fast
   --codex-thread <uuid>    Codex thread for the new route (default: CODEX_THREAD_ID env)
   --idempotency-key <key>  optional client idempotency key (also for the create-session request)
@@ -128,6 +134,26 @@ async function main() {
     model = args.model;
   }
 
+  let accessMode;
+
+  if (args["access-mode"] !== undefined) {
+    if (args["access-mode"] === true || !isValidAccessMode(args["access-mode"])) {
+      const error = `--access-mode must be one of: ${ACCESS_MODES.join(", ")}`;
+      console.error(error);
+      if (args.json) console.log(JSON.stringify({ ok: false, error }, null, 2));
+      process.exit(1);
+    }
+
+    accessMode = args["access-mode"];
+  }
+
+  if (!newSession && accessMode !== undefined && accessMode !== "normal") {
+    const error = `--access-mode ${accessMode} can only be applied to a new session (--new-session); existing sessions are not modified`;
+    console.error(error);
+    if (args.json) console.log(JSON.stringify({ ok: false, error }, null, 2));
+    process.exit(1);
+  }
+
   const token = args.token ?? process.env.AGENT_BRIDGE_TOKEN ?? readLocalToken({
     tokenFile: args["token-file"],
     projectDir: typeof args.project === "string" ? args.project : undefined
@@ -187,6 +213,7 @@ async function main() {
         token,
         "token-file": args["token-file"],
         "wait-ms": args["wait-ms"],
+        "access-mode": accessMode,
         "idempotency-key": typeof args["idempotency-key"] === "string" ? `${args["idempotency-key"]}:session` : undefined
       },
       { fetchImpl: fetch }
@@ -223,6 +250,8 @@ async function main() {
   };
 
   if (newSession) body.newSession = true;
+  const effectiveAccessMode = newSession ? createdSession?.accessMode : accessMode;
+  if (effectiveAccessMode) body.accessMode = effectiveAccessMode;
   if (effort) body.effort = effort;
   if (model) body.model = model;
   if (args["allow-parallel"] === true) body.allowParallel = true;
@@ -266,7 +295,16 @@ async function main() {
       JSON.stringify(
         {
           ...json,
-          ...(createdSession ? { sessionCreated: true, sessionRequestId: createdSession.requestId } : {}),
+          ...(createdSession
+            ? {
+                sessionCreated: true,
+                sessionRequestId: createdSession.requestId,
+                accessMode: createdSession.accessMode,
+                chatSecurityLevel: createdSession.chatSecurityLevel ?? null
+              }
+            : accessMode
+              ? { accessMode }
+              : {}),
           targetSession,
           ...(route ? { route: { project: route.project, session: route.session, codexThread: route.codexThread ?? null } } : {})
         },

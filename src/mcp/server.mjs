@@ -12,6 +12,16 @@ import {
 } from "../shared/routes.mjs";
 import { resolveStateDir, sameDirectory } from "../shared/state.mjs";
 import { DEFAULT_EFFORT, EFFORTS, isValidEffort, isValidModel } from "../shared/task-contract.mjs";
+import {
+  ACCESS_MODES,
+  DEFAULT_ACCESS_MODE,
+  accessModeToChatSecurityLevel,
+  clearSessionAccessSetting,
+  describeSessionAccess,
+  readSessionAccessSetting,
+  resolveSessionAccessDir,
+  writeSessionAccessSetting
+} from "../shared/session-access.mjs";
 import { createSession } from "../cli/create-session.mjs";
 
 export const DEFAULT_SERVICE_URL = "http://127.0.0.1:47821";
@@ -143,6 +153,8 @@ function activeTaskSummary(task) {
     effort: task.effort ?? null,
     effective_effort: task.effort ?? DEFAULT_EFFORT,
     model: task.model ?? null,
+    access_mode: task.accessMode ?? null,
+    chat_security_level: task.chatSecurityLevel ?? null,
     project: task.project,
     target_session: task.targetSession,
     codex_thread: task.codexThread ?? null,
@@ -217,6 +229,9 @@ function compactSessionResult(created) {
     session_id: created.sessionID ?? null,
     project: created.project ?? null,
     title: created.title ?? null,
+    access_mode: created.accessMode ?? null,
+    access_source: created.accessSource ?? null,
+    chat_security_level: created.chatSecurityLevel ?? null,
     reused: Boolean(created.reused),
     ...(created.timedOut ? { timed_out: true } : {}),
     ...(created.uncertain ? { uncertain: true } : {}),
@@ -340,10 +355,14 @@ export function createBridgeMcpServer() {
     {
       title: "Create MultiTool session",
       description:
-        "Create a new empty MultiTool chat in a registered project with a connected plugin (technical session.create; does not spend LLM tokens). Waits for the technical result up to wait_ms.",
+        "Create a new empty MultiTool chat in a registered project with a connected plugin (technical session.create; does not spend LLM tokens). Waits for the technical result up to wait_ms. access_mode controls the confirmation mode of the NEW session only: normal omits MultiTool chatSecurityLevel (previous/default behavior); allow-all explicitly requests full access via chatSecurityLevel=permissive for this session. Omit access_mode to use the persistent agent-bridge default for future new sessions (if set). Existing sessions are never modified; an unsupported requested mode fails before any task is sent.",
       inputSchema: {
         project: z.string().min(1).describe("Registered project directory"),
         title: z.string().max(200).optional().describe("Chat title (default: New chat)"),
+        access_mode: z
+          .enum(ACCESS_MODES)
+          .optional()
+          .describe("Confirmation mode for the NEW session: normal (default behavior) | allow-all (explicit full access, chatSecurityLevel=permissive). Omit to use the persistent default (if set)."),
         wait_ms: z.number().int().min(0).max(MAX_WAIT_MS).optional().describe("Bounded wait for session creation (default 30000)"),
         idempotency_key: z.string().max(200).optional().describe("Optional idempotency key for the session request")
       }
@@ -365,6 +384,7 @@ export function createBridgeMcpServer() {
             token,
             "token-file": process.env.AGENT_BRIDGE_TOKEN_FILE,
             "wait-ms": waitMs,
+            "access-mode": args.access_mode,
             "idempotency-key": args.idempotency_key
           },
           { fetchImpl: fetch }
@@ -392,6 +412,7 @@ export function createBridgeMcpServer() {
         "high = default for substantial multi-step engineering, analysis, or multi-file changes;",
         "max = rare, genuinely hard research or deeply coupled problems where high effort is clearly insufficient and extended autonomy is justified.",
         "Never use max routinely. model is an optional per-task override as providerID/modelID (for example deepseek/multitool-fast); when omitted the task keeps the current MultiTool plugin model configuration, and no global config is changed. No implicit parallel execution; the server guard rejects an active task in the same working tree unless separately allowed by existing rules.",
+        "access_mode controls the confirmation mode of a FRESH session only: normal omits MultiTool chatSecurityLevel (previous/default behavior); allow-all explicitly requests chatSecurityLevel=permissive for that new session. Omit access_mode to use the persistent agent-bridge default for future new sessions (if set). Existing sessions are never modified; access_mode=allow-all with an explicit existing session is refused before the task is sent. If the requested mode cannot be applied, the call fails before a task is sent.",
         "No task receipt or token is returned to the caller."
       ].join(" "),
       inputSchema: {
@@ -406,6 +427,10 @@ export function createBridgeMcpServer() {
           .string()
           .optional()
           .describe("Optional per-task model override as providerID/modelID (e.g. deepseek/multitool-fast); omit to keep the configured MultiTool model"),
+        access_mode: z
+          .enum(ACCESS_MODES)
+          .optional()
+          .describe("Confirmation mode for the FRESH session: normal (default behavior) | allow-all (explicit full access, chatSecurityLevel=permissive). Omit to use the persistent default (if set). Refused for an explicit existing session."),
         session: z
           .string()
           .regex(SESSION_ID_RE)
@@ -449,8 +474,16 @@ export function createBridgeMcpServer() {
           throw new Error("provide session (existing) or fresh_session=true");
         }
 
+        if (!fresh && args.access_mode !== undefined && args.access_mode !== "normal") {
+          throw new Error(
+            `access_mode ${args.access_mode} can only be applied to a fresh session; existing sessions are not modified`
+          );
+        }
+
         let targetSession = explicitSession;
         let createdSession = null;
+        let createdAccessMode = null;
+        let createdChatSecurityLevel = null;
         let route = null;
 
         if (fresh) {
@@ -468,6 +501,7 @@ export function createBridgeMcpServer() {
               token,
               "token-file": process.env.AGENT_BRIDGE_TOKEN_FILE,
               "wait-ms": waitMs,
+              "access-mode": args.access_mode,
               "idempotency-key": args.idempotency_key ? `${args.idempotency_key}:session` : undefined
             },
             { fetchImpl: fetch }
@@ -479,6 +513,8 @@ export function createBridgeMcpServer() {
           }
 
           createdSession = compactSessionResult(created);
+          createdAccessMode = created.accessMode ?? args.access_mode ?? "normal";
+          createdChatSecurityLevel = created.chatSecurityLevel ?? null;
           targetSession = created.sessionID;
 
           const registered = registerRoute(
@@ -503,6 +539,11 @@ export function createBridgeMcpServer() {
 
         if (model) body.model = model;
         if (fresh) body.newSession = true;
+        if (fresh) {
+          body.accessMode = createdAccessMode;
+        } else if (args.access_mode !== undefined) {
+          body.accessMode = args.access_mode;
+        }
 
         if (typeof args.idempotency_key === "string" && args.idempotency_key.trim()) {
           body.idempotencyKey = args.idempotency_key.trim();
@@ -521,6 +562,8 @@ export function createBridgeMcpServer() {
           reused: Boolean(json.reused),
           effort,
           model: json.model ?? model ?? null,
+          access_mode: json.accessMode ?? (fresh ? createdAccessMode : args.access_mode) ?? null,
+          chat_security_level: json.chatSecurityLevel ?? (fresh ? createdChatSecurityLevel : null) ?? null,
           project,
           target_session: targetSession,
           ...(fresh
@@ -656,6 +699,102 @@ export function createBridgeMcpServer() {
             : {}),
           ...(json.notificationReason ? { notification_reason: json.notificationReason } : {}),
           ...(json.notificationError ? { notification_error: json.notificationError } : {})
+        });
+      } catch (error) {
+        return errorResult(error);
+      }
+    }
+  );
+
+  server.registerTool(
+    "get_session_access_default",
+    {
+      title: "Get persistent session access default",
+      description:
+        "Read the persistent agent-bridge confirmation-mode default for FUTURE new MultiTool sessions. Stored in the agent-bridge state directory (session-access.json), not in MultiTool settings, opencode.json, or global permissions. Existing sessions are never modified.",
+      inputSchema: {}
+    },
+    async () => {
+      try {
+        const setting = readSessionAccessSetting(resolveSessionAccessDir());
+        const described = describeSessionAccess(setting);
+
+        return jsonResult({
+          mode: described.mode,
+          persistent: described.persistent,
+          updated_at: described.updatedAt,
+          effective_mode: described.mode,
+          chat_security_level: accessModeToChatSecurityLevel(described.mode) ?? null,
+          priority: "explicit per-call access_mode > persistent default > normal",
+          existing_sessions: "not modified; explicit access_mode=allow-all is refused for an existing session"
+        });
+      } catch (error) {
+        return errorResult(error);
+      }
+    }
+  );
+
+  server.registerTool(
+    "set_session_access_default",
+    {
+      title: "Set persistent session access default",
+      description:
+        "Set the persistent agent-bridge confirmation mode for FUTURE new MultiTool sessions only. mode=allow-all sets explicit full access (MultiTool chatSecurityLevel=permissive for newly created sessions); mode=normal clears the override and restores the normal default. Does not change MultiTool settings, opencode.json, global permissions, or existing sessions.",
+      inputSchema: {
+        mode: z.enum(ACCESS_MODES).describe("normal (clear override) | allow-all (permissive for future new sessions)")
+      }
+    },
+    async (args) => {
+      try {
+        const dir = resolveSessionAccessDir();
+        if (args.mode === DEFAULT_ACCESS_MODE) {
+          clearSessionAccessSetting(dir);
+          return jsonResult({
+            ok: true,
+            mode: DEFAULT_ACCESS_MODE,
+            persistent: false,
+            updated_at: null,
+            effective_mode: DEFAULT_ACCESS_MODE,
+            chat_security_level: null
+          });
+        }
+
+        const written = writeSessionAccessSetting(dir, args.mode);
+
+        return jsonResult({
+          ok: true,
+          mode: written.mode,
+          persistent: true,
+          updated_at: written.updatedAt,
+          effective_mode: written.mode,
+          chat_security_level: accessModeToChatSecurityLevel(written.mode) ?? null
+        });
+      } catch (error) {
+        return errorResult(error);
+      }
+    }
+  );
+
+  server.registerTool(
+    "clear_session_access_default",
+    {
+      title: "Clear persistent session access default",
+      description:
+        "Cancel the persistent agent-bridge confirmation-mode override. Future new MultiTool sessions return to normal behavior (MultiTool chatSecurityLevel omitted). Existing sessions are not modified.",
+      inputSchema: {}
+    },
+    async () => {
+      try {
+        const cleared = clearSessionAccessSetting(resolveSessionAccessDir());
+
+        return jsonResult({
+          ok: true,
+          mode: cleared.mode,
+          persistent: false,
+          cleared: true,
+          updated_at: null,
+          effective_mode: DEFAULT_ACCESS_MODE,
+          chat_security_level: null
         });
       } catch (error) {
         return errorResult(error);

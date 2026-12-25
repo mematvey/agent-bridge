@@ -9,6 +9,13 @@ import { bearerTokenFromHeader, ensureLocalToken, readLocalToken, resolveTokenFi
 import { migrateLegacyState, normalizeKeyDirectory, resolveServiceDataDir, resolveStateDir, resolveTokenFilePath, sameDirectory } from "../shared/state.mjs";
 import { loadRoutes, registerRoute, resolveTaskRoute } from "../shared/routes.mjs";
 import { EFFORTS, isValidEffort, isValidModel } from "../shared/task-contract.mjs";
+import {
+  ACCESS_MODES,
+  SESSION_ACCESS_CAPABILITY,
+  accessModeToChatSecurityLevel,
+  isValidAccessMode,
+  resolveSessionAccess
+} from "../shared/session-access.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 const SUBMIT_RESULT_CLI = path.join(REPO_ROOT, "src", "cli", "submit-result.mjs");
@@ -153,6 +160,13 @@ function validateSessionCreateInput(input) {
   }
 
   const request = { project: input.project.trim(), projectKey: normalizeKeyDirectory(input.project), title };
+  if (input.accessMode !== undefined) {
+    if (!isValidAccessMode(input.accessMode)) {
+      throw new HttpError(400, `accessMode must be one of: ${ACCESS_MODES.join(", ")}`);
+    }
+
+    request.accessMode = input.accessMode;
+  }
   if (input.idempotencyKey !== undefined) {
     if (typeof input.idempotencyKey !== "string" || !input.idempotencyKey.trim()) {
       throw new HttpError(400, "idempotencyKey must be a non-empty string");
@@ -185,6 +199,22 @@ function validateSessionCreateResult(input) {
   if (input.title !== undefined) {
     if (typeof input.title !== "string") throw new HttpError(400, "title must be a string");
     result.title = input.title.slice(0, 200);
+  }
+
+  if (input.accessMode !== undefined) {
+    if (!isValidAccessMode(input.accessMode)) {
+      throw new HttpError(400, `accessMode must be one of: ${ACCESS_MODES.join(", ")}`);
+    }
+
+    result.accessMode = input.accessMode;
+  }
+
+  if (input.chatSecurityLevel !== undefined) {
+    if (input.chatSecurityLevel !== "permissive") {
+      throw new HttpError(400, "chatSecurityLevel must be permissive when reported by the session.create result");
+    }
+
+    result.chatSecurityLevel = input.chatSecurityLevel;
   }
 
   if (input.detail !== undefined) {
@@ -283,6 +313,14 @@ function validateTaskInput(input) {
   if (input.source !== undefined) {
     if (typeof input.source !== "string") throw new HttpError(400, "source must be a string");
     task.source = input.source;
+  }
+
+  if (input.accessMode !== undefined) {
+    if (!isValidAccessMode(input.accessMode)) {
+      throw new HttpError(400, `accessMode must be one of: ${ACCESS_MODES.join(", ")}`);
+    }
+
+    task.accessMode = input.accessMode;
   }
 
   if (input.idempotencyKey !== undefined) {
@@ -462,6 +500,7 @@ export function createEventService(options = {}) {
   const tasks = new Map();
   const taskIdempotency = new Map();
   const sessionRequests = new Map();
+  const sessionAccessBySession = new Map();
   const sessionIdempotency = new Map();
   const sessionWaiters = new Map();
   const resultSubscribers = new Map();
@@ -593,6 +632,14 @@ export function createEventService(options = {}) {
       request.id = request.id;
       if (!request.projectKey) request.projectKey = normalizeDirectory(request.project) ?? request.project;
       sessionRequests.set(request.id, request);
+
+      if (request.status === "created" && request.sessionID) {
+        sessionAccessBySession.set(request.sessionID, {
+          accessMode: request.accessMode ?? "normal",
+          chatSecurityLevel: request.chatSecurityLevel ?? null,
+          project: request.project
+        });
+      }
 
       if (request.idempotencyKey) sessionIdempotency.set(`${request.projectKey}\u0000${request.idempotencyKey}`, request.id);
     }
@@ -845,21 +892,29 @@ export function createEventService(options = {}) {
       status: request.status,
       sessionID: request.sessionID ?? null,
       error: request.error ?? null,
+      accessMode: request.accessMode ?? null,
+      accessSource: request.accessSource ?? null,
+      chatSecurityLevel: request.chatSecurityLevel ?? null,
       createdAt: request.createdAt,
       updatedAt: request.updatedAt
     };
   }
 
-  function hasConnectedPlugin(directoryKey) {
-    if (!directoryKey) return false;
-    for (const subscriber of subscribers) {
+  function connectedPlugins(directoryKey) {
+    if (!directoryKey) return [];
+    const connected = [];
+    for (const subscriber of [...subscribers]) {
       if (subscriber.res.writableEnded || subscriber.res.destroyed) {
         subscribers.delete(subscriber);
         continue;
       }
-      if (subscriber.normalizedDirectory && subscriber.normalizedDirectory === directoryKey) return true;
+      if (subscriber.normalizedDirectory && subscriber.normalizedDirectory === directoryKey) connected.push(subscriber);
     }
-    return false;
+    return connected;
+  }
+
+  function hasConnectedPlugin(directoryKey) {
+    return connectedPlugins(directoryKey).length > 0;
   }
 
   function projectCodexThread(project) {
@@ -877,6 +932,12 @@ export function createEventService(options = {}) {
   function createSessionRequest(input) {
     const validated = validateSessionCreateInput(input);
     const directoryKey = sessionDirKey(validated.project);
+    let access;
+    try {
+      access = resolveSessionAccess({ requestedMode: validated.accessMode, stateDir });
+    } catch (error) {
+      throw new HttpError(409, error instanceof Error ? error.message : String(error));
+    }
     let matchingRoutes = [];
     try {
       matchingRoutes = loadRoutes({ stateDir }).routes.filter((route) => sameDirectory(route.project, validated.project));
@@ -891,13 +952,29 @@ export function createEventService(options = {}) {
       const existingId = sessionIdempotency.get(idempotencyKey);
       if (existingId) {
         const existing = sessionRequests.get(existingId);
-        if (existing) return { request: existing, reused: true, route: matchingRoutes[0] };
+        if (existing) {
+          const existingMode = existing.accessMode ?? "normal";
+          if (existingMode !== access.mode) {
+            throw new HttpError(
+              409,
+              `idempotencyKey was already used with accessMode=${existingMode}; refusing accessMode=${access.mode}`
+            );
+          }
+          return { request: existing, reused: true, route: matchingRoutes[0] };
+        }
       }
     }
-    if (!hasConnectedPlugin(directoryKey)) {
+    const connected = connectedPlugins(directoryKey);
+    if (connected.length === 0) {
       throw new HttpError(
         409,
         `plugin is not connected to project "${validated.project}": no MultiTool plugin SSE subscriber for this directory; open the project with the agent-bridge plugin enabled (no session.create event was published)`
+      );
+    }
+    if (access.chatSecurityLevel && !connected.some((subscriber) => subscriber.capabilities?.has(SESSION_ACCESS_CAPABILITY))) {
+      throw new HttpError(
+        409,
+        `connected MultiTool plugin does not support session access modes (missing capability "${SESSION_ACCESS_CAPABILITY}"); refusing accessMode=${access.mode} before creating a session or sending a task`
       );
     }
     const now = new Date().toISOString();
@@ -909,6 +986,9 @@ export function createEventService(options = {}) {
       status: "pending",
       eventId: null,
       receipt: randomUUID(),
+      accessMode: access.mode,
+      accessSource: access.source,
+      ...(access.chatSecurityLevel ? { chatSecurityLevel: access.chatSecurityLevel } : {}),
       ...(validated.idempotencyKey ? { idempotencyKey: validated.idempotencyKey } : {}),
       createdAt: now,
       updatedAt: now
@@ -923,11 +1003,16 @@ export function createEventService(options = {}) {
       deliveryToken: request.receipt,
       sessionRequestId: request.id,
       title: validated.title,
+      accessMode: access.mode,
+      accessSource: access.source,
+      ...(access.chatSecurityLevel ? { chatSecurityLevel: access.chatSecurityLevel } : {}),
       meta: {
         requestId: request.id,
         correlationId: request.id,
         title: validated.title,
-        project: validated.project
+        project: validated.project,
+        accessMode: access.mode,
+        ...(access.chatSecurityLevel ? { chatSecurityLevel: access.chatSecurityLevel } : {})
       },
       createdAt: now
     };
@@ -939,7 +1024,14 @@ export function createEventService(options = {}) {
     sessionRequests.set(request.id, request);
     if (idempotencyKey) sessionIdempotency.set(idempotencyKey, request.id);
     appendSessionRecord(request);
-    const candidates = [...subscribers].filter((subscriber) => eventMatchesSubscriber(event, subscriber));
+    let candidates = [...subscribers].filter((subscriber) => eventMatchesSubscriber(event, subscriber));
+    const capableCandidates = candidates.filter((subscriber) =>
+      subscriber.capabilities?.has(SESSION_ACCESS_CAPABILITY)
+    );
+    if (capableCandidates.length > 0) candidates = capableCandidates;
+    if (access.chatSecurityLevel) {
+      candidates = candidates.filter((subscriber) => subscriber.capabilities?.has(SESSION_ACCESS_CAPABILITY));
+    }
     const claimed = candidates[0] ?? null;
     for (const subscriber of candidates) {
       if (subscriber.res.writableEnded || subscriber.res.destroyed) {
@@ -974,6 +1066,11 @@ export function createEventService(options = {}) {
       }
       throw new HttpError(409, "session create result already finalized");
     }
+    if (validated.status === "created" && request.chatSecurityLevel && validated.chatSecurityLevel !== request.chatSecurityLevel) {
+      validated.status = "failed";
+      validated.detail = `MultiTool did not apply required chatSecurityLevel=${request.chatSecurityLevel} (reported: ${validated.chatSecurityLevel ?? "none"})`;
+      delete validated.sessionID;
+    }
     if (validated.status === "created") {
       if (!validated.sessionID) throw new HttpError(400, "created result requires sessionID");
       request.initiator = "plugin";
@@ -994,6 +1091,16 @@ export function createEventService(options = {}) {
     request.status = validated.status;
     request.sessionID = validated.sessionID ?? null;
     request.error = validated.status === "failed" ? validated.detail ?? "session create failed" : null;
+    request.chatSecurityLevel =
+      validated.status === "created" ? validated.chatSecurityLevel ?? request.chatSecurityLevel ?? null : null;
+    request.accessMode = request.accessMode ?? validated.accessMode ?? "normal";
+    if (validated.status === "created" && validated.sessionID) {
+      sessionAccessBySession.set(validated.sessionID, {
+        accessMode: request.accessMode,
+        chatSecurityLevel: request.chatSecurityLevel,
+        project: request.project
+      });
+    }
     request.result = validated;
     request.updatedAt = now;
     appendSessionRecord(request);
@@ -1046,6 +1153,26 @@ export function createEventService(options = {}) {
 
   function createTask(input) {
     const validated = validateTaskInput(input);
+    if (validated.accessMode !== undefined && validated.accessMode !== "normal" && validated.newSession !== true) {
+      throw new HttpError(
+        409,
+        `accessMode=${validated.accessMode} can only be applied to a new session; existing sessions are not modified`
+      );
+    }
+    if (validated.accessMode === "allow-all") {
+      const granted = validated.newSession === true ? sessionAccessBySession.get(validated.targetSession) : null;
+      if (
+        !granted ||
+        granted.accessMode !== "allow-all" ||
+        granted.chatSecurityLevel !== "permissive" ||
+        !sameDirectory(granted.project, validated.project)
+      ) {
+        throw new HttpError(
+          409,
+          "accessMode=allow-all requires targetSession to be a new session created through /session-requests with allow-all (chatSecurityLevel=permissive); existing or unknown sessions are not modified"
+        );
+      }
+    }
     if (validated.idempotencyKey) {
       const key = taskIdempotencyKey(validated.project, validated.idempotencyKey);
       const existingId = taskIdempotency.get(key);
@@ -1073,6 +1200,10 @@ export function createEventService(options = {}) {
       ...(validated.effort ? { effort: validated.effort } : {}),
       ...(validated.model ? { model: validated.model } : {}),
       ...(validated.source ? { source: validated.source } : {}),
+      ...(validated.accessMode ? { accessMode: validated.accessMode } : {}),
+      ...(validated.accessMode && accessModeToChatSecurityLevel(validated.accessMode)
+        ? { chatSecurityLevel: accessModeToChatSecurityLevel(validated.accessMode) }
+        : {}),
       ...(validated.idempotencyKey ? { idempotencyKey: validated.idempotencyKey } : {}),
       ...(validated.meta ? { meta: validated.meta } : {}),
       createdAt: now,
@@ -1115,6 +1246,8 @@ export function createEventService(options = {}) {
       text: buildTaskPromptText(task),
       ...(task.effort ? { effort: task.effort } : {}),
       ...(task.model ? { model: task.model } : {}),
+      ...(task.accessMode ? { accessMode: task.accessMode } : {}),
+      ...(task.chatSecurityLevel ? { chatSecurityLevel: task.chatSecurityLevel } : {}),
       directory: task.project,
       source: task.source ?? "task",
       taskId: task.id,
@@ -1549,11 +1682,19 @@ export function createEventService(options = {}) {
       since = nextSeq - 1;
     }
     const currentSeq = nextSeq - 1;
+    const rawCapabilities = url.searchParams.get("capabilities") ?? req.headers["x-agent-bridge-capabilities"] ?? "";
+    const capabilities = new Set(
+      String(Array.isArray(rawCapabilities) ? rawCapabilities.join(",") : rawCapabilities)
+        .split(",")
+        .map((value) => value.trim())
+        .filter(Boolean)
+    );
     const subscriber = {
       res,
       lastSeq: currentSeq,
       sessionID: url.searchParams.get("sessionID"),
       normalizedDirectory: normalizeDirectory(url.searchParams.get("directory")),
+      capabilities,
       sentTaskIds: new Set()
     };
     res.writeHead(200, {
@@ -1641,7 +1782,10 @@ export function createEventService(options = {}) {
           eventId: request.eventId,
           seq: request.seq,
           reused,
-          receipt: request.receipt
+          receipt: request.receipt,
+          accessMode: request.accessMode ?? "normal",
+          accessSource: request.accessSource ?? "default",
+          chatSecurityLevel: request.chatSecurityLevel ?? null
         });
         return;
       }
@@ -1658,7 +1802,10 @@ export function createEventService(options = {}) {
           sessionID: current.sessionID ?? null,
           project: current.project,
           title: current.title,
-          error: current.error ?? null
+          error: current.error ?? null,
+          accessMode: current.accessMode ?? "normal",
+          accessSource: current.accessSource ?? "default",
+          chatSecurityLevel: current.chatSecurityLevel ?? null
         });
         return;
       }
@@ -1677,6 +1824,8 @@ export function createEventService(options = {}) {
           status: updated.status,
           sessionID: updated.sessionID ?? null,
           duplicate,
+          accessMode: updated.accessMode ?? "normal",
+          chatSecurityLevel: updated.chatSecurityLevel ?? null,
           route: updated.route ?? null
         });
         return;
@@ -1690,6 +1839,8 @@ export function createEventService(options = {}) {
           eventId: task.eventId,
           seq: task.seq,
           model: task.model ?? null,
+          accessMode: task.accessMode ?? null,
+          chatSecurityLevel: task.chatSecurityLevel ?? null,
           reused,
           resultReceipt: task.resultReceipt ?? null
         });

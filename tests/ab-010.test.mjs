@@ -370,13 +370,16 @@ test("MCP server handshake, tool schemas, register/list, create_session, submit_
     const tools = await client.listTools();
     const names = tools.tools.map((tool) => tool.name).sort();
     assert.deepEqual(names, [
+      "clear_session_access_default",
       "create_session",
       "get_result",
+      "get_session_access_default",
       "get_task",
       "list_projects",
       "list_routes",
       "register_project",
       "retry_notification",
+      "set_session_access_default",
       "submit_task"
     ]);
 
