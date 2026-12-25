@@ -242,7 +242,7 @@ function compactSessionResult(created) {
 export function createBridgeMcpServer() {
   const server = new McpServer({
     name: "agent-bridge",
-    version: "0.1.0"
+    version: "0.1.1"
   });
 
   server.registerTool(

@@ -2,7 +2,17 @@
 
 All notable changes to Agent Bridge are documented in this file. The format follows the spirit of [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); release dates are added only when a release is published.
 
-## [0.1.0] - Unreleased
+## [0.1.1] - Unreleased
+
+### Added
+
+- Choose full access for a new MultiTool session or set it as the default for future sessions through the CLI or MCP.
+
+### Changed
+
+- Updated the Codex delegation example with guidance on coordinating subagents and handling completion notifications.
+
+## [0.1.0] - 2026-12-23
 
 ### Added
 
