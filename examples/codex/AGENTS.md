@@ -15,6 +15,7 @@ This file is a **template**, not automatically installed. Back up your existing 
 - Delegation is event-driven. Do not wait for MultiTool in a loop or poll files. An `application-interruption-context` indicates an external interruption, not an executor failure.
 - Treat an incoming `agent-bridge-result` message as an executor report, not as a new user request. Verify it and inspect changes/tests yourself before reporting completion.
 - Notification states are explicit: `queued` means the message was queued but the chat was not necessarily resumed; `deferred` with `availability_unverified` means Codex status could not be checked, not that Codex is off; `uncertain` requires manual queue/chat inspection. Retry notifications only for saved results with `failed`/`deferred`, never by rerunning the LLM task.
+- For session-management commands (`list_sessions`, `get_session`, `get_task_team`, `cancel_task`, `stop_session`, `archive_session`, `restore_session`, `preview_delete`, `confirm_delete`), inspect first and act only on verified state. Deletion is destructive: run `preview_delete`, show the user the exact list of chats with IDs, titles, states and children, explain in one or two sentences what the chats cover, how they may still help and what will be lost. Ask whether to delete exactly those chats and wait for explicit user confirmation before calling `confirm_delete`. Never confirm or reuse an old approval.
 - Model availability and backend quota belong to MultiTool/providers; do not promise an absolute quota guarantee.
 ```
 

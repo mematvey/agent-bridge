@@ -7,6 +7,12 @@ description: Delegate independent tasks from Codex to MultiTool through the loca
 
 Codex coordinates the work; the external executor runs in MultiTool. Use Agent Bridge for substantial, independent, delegable tasks when the bridge is running and the current project is registered. Handle ordinary questions, tiny edits, and work that is cheaper to do immediately yourself. Follow explicit user preferences, local `AGENTS.md`, and project constraints.
 
+## Session management
+
+The bridge can list, inspect, cancel, stop, archive, restore and delete MultiTool chats for the registered project. MCP tools: `list_sessions`, `get_session`, `get_task_team`, `cancel_task`, `stop_session`, `archive_session`, `restore_session`, `preview_archive`, `preview_delete`, `confirm_delete` (CLI equivalents use `agent-bridge <command> --project ...`). Inspect first with `list_sessions`/`get_session`/`get_task_team` and act only on verified state. For `stop_session`, pass the exact `run_id` from `get_session`.
+
+Deletion is destructive and is two-stage: call `preview_delete`, show the user the exact list of chats (IDs, titles, states, children) and in one or two sentences explain their topics, possible future uses and what will be lost. Ask whether to delete exactly those chats, wait for explicit user confirmation, then call `confirm_delete` with the same `project`, `ids`, `token` and `confirmed: true`. Never confirm an old preview, never match chats by name only, and never delete active or unverified trees. The full rule is in `examples/codex/AGENTS.md` and in the `src/shared/management.mjs` `deletionRule`.
+
 ## Model and effort selection
 
 The default model is DeepSeek V4.1 Flash with `high` effort. Choose the least capacity that is sufficient, and pass `effort` explicitly when the tool supports it.

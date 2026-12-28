@@ -2,6 +2,22 @@
 
 All notable changes to Agent Bridge are documented in this file. The format follows the spirit of [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); release dates are added only when a release is published.
 
+## [0.2.0] - Unreleased
+
+### Added
+
+- Session management through the local bridge service: viewing, cancelling, archiving, restoring and deleting MultiTool chats.
+- CLI commands: `list-sessions`, `get-session`, `get-task-team`, `cancel-task`, `stop-session`, `archive-session`, `restore-session`, `preview-archive`, `preview-delete`, `confirm-delete` (also exposed over MCP).
+- Recursive, repeat-protected session tree traversal with a strict limit, messageID-scoped current run detection for reused chats, and evidence-based child attribution.
+- Two-stage, preview-bound deletion with explicit user confirmation, tree-revision check, targeted route cleanup (session-only), and partial-deletion reporting.
+- Idempotent `cancel_task` (`cancelling`/`cancelled` states), restart reconciliation with deduplicated block notifications, and block notifications only from the running service.
+- `session.manage` SSE operation with claim/respond correlation, expiry, and request deduplication in the plugin.
+
+### Changed
+
+- MCP server version is 0.2.0; session management tools are registered with per-operation input schemas.
+- `session.manage` is reserved and rejected from ordinary event publication.
+
 ## [0.1.1] - Unreleased
 
 ### Added

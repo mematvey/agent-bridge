@@ -107,3 +107,25 @@ When available, the adapter runs `queue --thread <uuid> --message <compact-json>
 - Codex delivery is asynchronous; inspect `GET /tasks/:taskId`.
 - Already-running MultiTool clients may need a manual restart to reread the token after rotation; the current chat is not stopped by the bridge.
 - The bridge is Windows-only. OpenCode integration is a future goal and is not currently supported.
+
+## Session management
+
+Send authenticated JSON to `POST /management` with `operation`, an absolute registered `project` and the target fields below. MCP uses the same keys. CLI names use hyphens and return JSON.
+
+| Operation | Target |
+| --- | --- |
+| list_sessions | Project only |
+| get_session, archive_session, restore_session | session_id |
+| get_task_team | task_id or session_id |
+| cancel_task | task_id |
+| stop_session | session_id and run_id from get_session |
+| preview_archive, preview_delete | ids array |
+| confirm_delete | Same ids and project, token from preview_delete, confirmed true after user approval |
+
+The service selects a project subscriber advertising `session-management-v1`. Its ephemeral `session.manage` event carries a request ID, expiry and private delivery token. The plugin claims and answers `POST /management/<id>` using the bearer and `X-Delivery-Token`. Requests expire after 12 seconds and bypass the event log. Disconnects and timeouts require a fresh inspection. A missing chat or disconnected plugin requires checking the project in MultiTool and reconnecting before reconciliation.
+
+The plugin reads at most 100 sessions per tree and up to 501 messages per chat to detect truncation. List results use the active status map. Detailed inspections use terminal message evidence and pending request lists to infer idle. A missing active entry alone is insufficient. A task's user message and linked task tool metadata identify current workers. Older or ambiguous descendants can appear with `currentRun: false`. Token fields sum distinct assistant messages, with cache reads and writes separate. They describe model usage, not subscription charges. Missing evidence yields null metrics or unknown states. Session titles and IDs are returned without messages or tool arguments.
+
+A queued task can be cancelled before dispatch. After dispatch, `cancelling` locks the project until a verified stop or a task result. Retry `cancel_task` to reconcile. The plugin passes the SDK run ID to abort and checks the tree again. A reconnect performs read-only reconciliation. Permission and question signals trigger a fresh inspection and the service deduplicates notifications by request ID. The bridge cannot approve requests or inject coordination messages without starting another turn.
+
+Use archive for reversible cleanup. Deletion previews expire after five minutes, are single-use and bind the project, ordered roots and tree revision. Follow the preview instruction and obtain explicit confirmation each time. MultiTool deletes recursively. The plugin checks for remaining children before deleting a parent and verifies each disappearance by SDK 404. Concurrent external activity can still race the final SDK call because MultiTool has no atomic conditional delete. Inspect remaining IDs after partial deletion. Only verified session routes are removed. Project registrations, results and files are retained.
