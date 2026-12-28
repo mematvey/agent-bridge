@@ -15,6 +15,7 @@ All notable changes to Agent Bridge are documented in this file. The format foll
 
 ### Changed
 
+- Codex instructions require asking the user and pausing when Agent Bridge cannot accept a task. Independent execution requires explicit permission.
 - MCP server version is 0.2.0; session management tools are registered with per-operation input schemas.
 - `session.manage` is reserved and rejected from ordinary event publication.
 
