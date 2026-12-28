@@ -1,3 +1,5 @@
+import { createManagement } from "./management.mjs";
+import { managementCapability } from "../shared/management.mjs";
 import http from "node:http";
 import { randomUUID } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
@@ -73,6 +75,7 @@ function validateEventInput(input) {
     throw new HttpError(400, "invalid event type");
   }
 
+  if (type === "session.manage") throw new HttpError(400, "Reserved event type");
   const event = { type };
 
   if (input.directory !== undefined) {
@@ -513,6 +516,29 @@ export function createEventService(options = {}) {
   let listening = false;
   let closed = false;
   let boundPort = options.port ?? DEFAULT_PORT;
+  const management = createManagement({
+    tasks, getTask, append: appendTaskRecord, connected: project => connectedPlugins(normalizeDirectory(project)),
+    send: sendEventToSubscriber, stateDir, fail: message => new HttpError(409, message),
+    notify(task, block) {
+      if (closed || !codexAdapter?.enabled || !task.codexThread) return;
+      const payload = {
+        type: "agent-bridge-blocked", taskId: task.id, project: task.project,
+        targetSession: block.id, waiting: block.waiting, thread: task.codexThread
+      };
+      Promise.resolve().then(() => {
+        if (!closed && !task.result && task.status !== "cancelled" && task.status !== "cancelling" && task.blocks?.includes(block)) {
+          return codexAdapter.deliver(payload, "block:" + task.id + ":" + block.requestID, { thread: task.codexThread });
+        }
+      }).catch(() => logger.warn?.("Block notification failed"));
+    },
+    settle(task) {
+      for (const waiter of resultSubscribers.get(task.id) ?? []) {
+        clearTimeout(waiter.timer);
+        waiter.resolve({ taskId: task.id, settled: true, task });
+      }
+      resultSubscribers.delete(task.id);
+    }
+  });
 
   if (dataDir) {
     mkdirSync(dataDir, { recursive: true });
@@ -594,6 +620,7 @@ export function createEventService(options = {}) {
       }
     }
     for (const task of tasks.values()) {
+      if (task.status === "cancelled" || task.status === "cancelling") continue;
       const pendingNotification = task.notificationStatus === "pending" || task.notificationStatus === "delivering";
 
       if (pendingNotification && !task.notificationSettled) {
@@ -796,6 +823,10 @@ export function createEventService(options = {}) {
     const event = events.find((item) => item.id === task.eventId);
     if (!event) return;
 
+    if (!task.dispatched) {
+      task.dispatched = true;
+      appendTaskRecord(task);
+    }
     subscriber.sentTaskIds.add(task.id);
     sendEventToSubscriber(subscriber, event);
   }
@@ -1143,7 +1174,7 @@ export function createEventService(options = {}) {
     const wanted = normalizeKeyDirectory(project);
     for (const task of tasks.values()) {
       if (!task || !task.project) continue;
-      if (!["queued", "accepted", "running", "pending"].includes(task.status)) continue;
+      if (!["queued", "accepted", "running", "pending", "cancelling"].includes(task.status)) continue;
       if (task.result) continue;
       if (normalizeKeyDirectory(task.project) !== wanted) continue;
       active.push(task);
@@ -1180,6 +1211,10 @@ export function createEventService(options = {}) {
         const existing = tasks.get(existingId);
         if (existing) return { task: existing, reused: true };
       }
+    }
+    if (management.locked(validated.project) || activeTasksInDirectory(validated.project).some(t =>
+      t.status === "cancelling")) {
+      throw new HttpError(409, "Session or project is locked pending reconciliation");
     }
     if (validated.newSession === true && validated.allowParallel !== true) {
       const active = activeTasksInDirectory(validated.project);
@@ -1261,6 +1296,10 @@ export function createEventService(options = {}) {
       },
       createdAt: now
     };
+    if (connectedPlugins(normalizeDirectory(task.project)).some(s => s.capabilities.has(managementCapability))) {
+      const timestamp = (BigInt(Date.now()) * 4096n).toString(16).padStart(14, "0");
+      task.messageID = event.messageID = "msg_" + timestamp + randomUUID().replaceAll("-", "").slice(0, 14);
+    }
     task.eventId = event.id;
     task.seq = event.seq;
     events.push(event);
@@ -1337,6 +1376,7 @@ export function createEventService(options = {}) {
     if (task.resultReceipt && !tokenEquals(task.resultReceipt, providedReceipt)) {
       throw new HttpError(403, "result receipt mismatch");
     }
+    if (task.status === "cancelled") return { task, duplicate: true };
     if (validated.receipt) delete validated.receipt;
     if (validated.deliveryId !== undefined) {
       const known = findDeliveryById(validated.deliveryId);
@@ -1361,6 +1401,7 @@ export function createEventService(options = {}) {
       recordedAt: new Date().toISOString()
     };
     task.result = result;
+    task.blocks = [];
     task.status = validated.status;
     task.updatedAt = result.recordedAt;
     task.deliveryStatus = task.wakeDeliveryStatus ?? task.deliveryStatus ?? "not_configured";
@@ -1620,7 +1661,7 @@ export function createEventService(options = {}) {
 
   function waitForResult(taskId, timeoutMs = 0) {
     const task = getTask(taskId);
-    if (task.result) return Promise.resolve({ taskId: task.id, settled: true, task });
+    if (task.result || task.status === "cancelled") return Promise.resolve({ taskId: task.id, settled: true, task });
     const boundedTimeout = Math.max(0, Math.min(Number.isFinite(timeoutMs) ? timeoutMs : 0, 300000));
     return new Promise((resolve) => {
       const entry = {
@@ -1707,6 +1748,10 @@ export function createEventService(options = {}) {
     if (since < currentSeq) {
       for (const event of events) {
         if (event.seq > since && event.seq <= currentSeq && event.type !== "session.create" && eventMatchesSubscriber(event, subscriber)) {
+          if (event.taskId && tasks.has(event.taskId)) {
+            deliverQueuedTaskToSubscriber(tasks.get(event.taskId), subscriber);
+            continue;
+          }
           subscriber.sentTaskIds.add(event.taskId ?? "");
           res.write(formatSseEvent({ id: event.seq, event: event.type, data: event }));
         }
@@ -1714,9 +1759,17 @@ export function createEventService(options = {}) {
     }
     res.write(formatSseEvent({ event: "ready", data: { type: "ready", seq: currentSeq, createdAt: new Date().toISOString() } }));
     subscribers.add(subscriber);
+    if (subscriber.normalizedDirectory && subscriber.capabilities.has(managementCapability)) {
+      management.reconcile(subscriber.normalizedDirectory)
+        .then((report) => {
+          if (report.errors.length) logger.warn?.(`[event-service] reconcile could not verify: ${report.errors.map(e => e.task_id).join(", ")}`);
+        })
+        .catch((error) => logger.warn?.(`Session reconciliation unavailable: ${error?.message ?? String(error)}`));
+    }
     for (const task of tasks.values()) deliverQueuedTaskToSubscriber(task, subscriber);
     logger.info?.(`[event-service] sse connected subscribers=${subscribers.size}`);
     const cleanup = () => {
+      management.disconnect(subscriber);
       if (subscribers.delete(subscriber)) {
         logger.info?.(`[event-service] sse disconnected subscribers=${subscribers.size}`);
       }
@@ -1743,6 +1796,34 @@ export function createEventService(options = {}) {
       }
       if (req.method === "GET" && url.pathname === "/events") {
         handleSse(req, res, url);
+        return;
+      }
+      if (req.method === "POST" && url.pathname === "/session-signal") {
+        const input = await readJsonBody(req);
+        if (!isPlainObject(input) || !SESSION_ID_PATTERN.test(input.sessionID) || !normalizeDirectory(input.project)) {
+          throw new HttpError(400, "Invalid session signal");
+        }
+        try {
+          const report = await management.reconcile(input.project, input.sessionID);
+          if (report.errors.length) logger.warn?.(`[event-service] session-signal reconcile errors: ${report.errors.map(e => e.task_id).join(", ")}`);
+        } catch (error) {
+          logger.warn?.(`[event-service] session-signal reconcile unavailable: ${error?.message ?? String(error)}`);
+        }
+        sendJson(res, 200, { ok: true });
+        return;
+      }
+      if (req.method === "POST" && url.pathname === "/management") {
+        const input = await readJsonBody(req);
+        if (!isPlainObject(input)) throw new HttpError(400, "Invalid request");
+        const response = await management.execute(input);
+        sendJson(res, 200, response);
+        return;
+      }
+      if (req.method === "POST" && url.pathname.startsWith("/management/")) {
+        const body = await readJsonBody(req);
+        if (!isPlainObject(body)) throw new HttpError(400, "Invalid response");
+        management.respond(url.pathname.slice(12), req.headers["x-delivery-token"], body);
+        sendJson(res, 200, { ok: true });
         return;
       }
       if (req.method === "POST" && url.pathname === "/publish") {
@@ -1951,6 +2032,8 @@ export function createEventService(options = {}) {
 
   async function close() {
     closed = true;
+    management.disconnect();
+    codexAdapter?.close?.();
     if (heartbeatTimer) {
       clearInterval(heartbeatTimer);
       heartbeatTimer = null;

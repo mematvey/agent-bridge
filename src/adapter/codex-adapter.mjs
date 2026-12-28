@@ -771,6 +771,7 @@ export function createCodexAdapter(options = {}) {
     );
   }
 
+  let closed = false;
   async function deliverInternal(payload, key = null, deliverOptions = {}) {
     const deliverTarget = validateCodexTarget(deliverOptions.thread ?? target);
     if (!deliverTarget) return null;
@@ -789,6 +790,12 @@ export function createCodexAdapter(options = {}) {
     deliveries.push(record);
 
     const availability = await checkAvailability();
+    if (closed) {
+      record.status = "aborted";
+      record.resumed = false;
+      record.finishedAt = new Date().toISOString();
+      return null;
+    }
     if (!availability.available) {
       record.status = "deferred";
       record.resumed = false;
@@ -809,9 +816,15 @@ export function createCodexAdapter(options = {}) {
 
     try {
       const result = await runQueueWithTimeout(
-        () => runner.run(codexPath, args, { timeoutMs: queueTimeoutMs }),
+        () => closed ? null : runner.run(codexPath, args, { timeoutMs: queueTimeoutMs }),
         queueTimeoutMs
       );
+      if (closed) {
+        record.status = "aborted";
+        record.resumed = false;
+        record.finishedAt = new Date().toISOString();
+        return null;
+      }
       record.exitCode = Number.isInteger(result?.status) ? result.status : 0;
       if (result?.stdout) record.stdout = String(result.stdout).slice(0, 2000);
       if (result?.stderr) record.stderr = String(result.stderr).slice(0, 2000);
@@ -904,7 +917,7 @@ export function createCodexAdapter(options = {}) {
   }
 
   function deliver(payload, key = null, deliverOptions = {}) {
-    if (!enabled) return Promise.resolve(null);
+    if (!enabled || closed) return Promise.resolve(null);
     if (key && handledStatus.has(key)) return Promise.resolve(null);
     if (key && inflight.has(key)) return inflight.get(key);
 
@@ -926,6 +939,7 @@ export function createCodexAdapter(options = {}) {
     target,
     runner,
     deliveries,
+    close() { closed = true; },
     deliver,
     checkAvailability,
     isDelivered: (key) => handledStatus.get(key) === "delivered",

@@ -1,3 +1,4 @@
+import { operations } from "../shared/management.mjs";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
@@ -242,8 +243,32 @@ function compactSessionResult(created) {
 export function createBridgeMcpServer() {
   const server = new McpServer({
     name: "agent-bridge",
-    version: "0.1.1"
+    version: "0.2.0"
   });
+
+  for (const [operation, description] of Object.entries(operations)) {
+    const inputSchema = { project: z.string().min(1) };
+    if (operation === "cancel_task") inputSchema.task_id = z.string().regex(TASK_ID_RE);
+    else if (operation === "get_task_team") {
+      inputSchema.task_id = z.string().regex(TASK_ID_RE).optional();
+      inputSchema.session_id = z.string().regex(SESSION_ID_RE).optional();
+    } else if (operation.startsWith("preview_") || operation === "confirm_delete") {
+      inputSchema.ids = z.array(z.string().regex(SESSION_ID_RE)).min(1).max(100);
+    } else if (operation !== "list_sessions") inputSchema.session_id = z.string().regex(SESSION_ID_RE);
+    if (operation === "stop_session") inputSchema.run_id = z.string().min(1);
+    if (operation === "confirm_delete") {
+      inputSchema.confirmed = z.literal(true);
+      inputSchema.token = z.string().uuid();
+    }
+    server.registerTool(operation, { description, inputSchema }, async args => {
+      try {
+        const response = await apiRequest("POST", "/management", { body: { operation, ...args }, timeoutMs: 40000 });
+        return jsonResult(response.json);
+      } catch (error) {
+        return errorResult(error);
+      }
+    });
+  }
 
   server.registerTool(
     "list_projects",

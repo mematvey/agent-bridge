@@ -5,7 +5,13 @@ description: Delegate independent tasks from Codex to MultiTool through the loca
 
 # Agent Bridge
 
-Codex coordinates the work; the external executor runs in MultiTool. Use Agent Bridge for substantial, independent, delegable tasks when the bridge is running and the current project is registered. Handle ordinary questions, tiny edits, and work that is cheaper to do immediately yourself. Follow explicit user preferences, local `AGENTS.md`, and project constraints.
+Codex coordinates the work; the external executor runs in MultiTool. Use Agent Bridge for substantial, independent, delegable tasks. Follow the stop rule below if delegation is blocked. Handle ordinary questions, tiny edits, and work that is cheaper to do immediately yourself. Follow explicit user preferences, local `AGENTS.md`, and project constraints.
+
+## Session management
+
+The bridge can list, inspect, cancel, stop, archive, restore and delete MultiTool chats for the registered project. MCP tools: `list_sessions`, `get_session`, `get_task_team`, `cancel_task`, `stop_session`, `archive_session`, `restore_session`, `preview_archive`, `preview_delete`, `confirm_delete` (CLI equivalents use `agent-bridge <command> --project ...`). Inspect first with `list_sessions`/`get_session`/`get_task_team` and act only on verified state. For `stop_session`, pass the exact `run_id` from `get_session`.
+
+Deletion is destructive and is two-stage: call `preview_delete`, show the user the exact list of chats (IDs, titles, states, children) and in one or two sentences explain their topics, possible future uses and what will be lost. Ask whether to delete exactly those chats, wait for explicit user confirmation, then call `confirm_delete` with the same `project`, `ids`, `token` and `confirmed: true`. Never confirm an old preview, never match chats by name only, and never delete active or unverified trees. The full rule is in `examples/codex/AGENTS.md` and in the `src/shared/management.mjs` `deletionRule`.
 
 ## Model and effort selection
 
@@ -21,7 +27,7 @@ Model availability and backend quota are controlled by MultiTool and its provide
 ## Delegation rules
 
 1. Prefer the available `agent-bridge` MCP tools to read the current schema, create sessions, submit tasks, and inspect results. In `submit_task`, provide `project`, `prompt`, `effort`, `codex_thread` for the current chat, and a unique `idempotency_key`; fresh session creation is the default. Use `get_task`/`get_result` only for bounded diagnosis, not a polling loop. If MCP is unavailable, use the global `agent-bridge` CLI in PowerShell.
-2. Do not start, stop, or restart the bridge or manage the Codex daemon automatically. If the bridge is offline, ask the user to run `agent-bridge start` and continue independent work. A running bridge manages an owned Codex daemon from Desktop lifecycle; manual `agent-bridge daemon start|stop|status|recover` commands belong to the user unless they explicitly request a diagnostic command.
+2. Do not start, stop, or restart the bridge or manage the Codex daemon automatically. If Agent Bridge is unavailable, the project plugin is disconnected, or the bridge cannot accept a delegated task, use Ask User Question to explain the blocker and ask how to proceed. Stop all work on the request until the user replies. Do not start or continue the task yourself without explicit permission. If the question tool is unavailable, ask directly in chat and wait. A running bridge manages an owned Codex daemon from Desktop lifecycle; manual `agent-bridge daemon start|stop|status|recover` commands belong to the user unless they explicitly request a diagnostic command.
 3. For a new project, use an absolute path and `register-project`; if the plugin is not connected to that directory, ask the user to open the project in MultiTool. Never invent session IDs. The result route must point to the current Codex thread (`$env:CODEX_THREAD_ID` or a known UUID), never another chat.
 4. Create a fresh session for a new assignment, especially after a large context. Reuse a session only when its context helps. Do not run concurrent editing tasks in the same working tree. For parallel editing, use separate Git worktrees or project directories and coordinate the changes.
 5. State a concrete deliverable, scope boundaries, relevant files, and acceptance checks. For `medium`, give exact steps; for `high`/`max`, allow reasonable autonomy within the agreed scope. Do not pass secrets or unrelated private context. The bridge adds the required completion and result-submission instructions automatically.

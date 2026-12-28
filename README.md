@@ -82,7 +82,7 @@ The bridge stops its own daemon and verified helper processes. An external daemo
 
 ### For agents: delegate a task
 
-MCP tools: `register_project`, `list_projects`, `list_routes`, `create_session`, `submit_task`, `get_task`, `get_result`, and `retry_notification`.
+MCP tools: `register_project`, `list_projects`, `list_routes`, `create_session`, `submit_task`, `get_task`, `get_result`, `retry_notification`, and session management: `list_sessions`, `get_session`, `get_task_team`, `cancel_task`, `stop_session`, `archive_session`, `restore_session`, `preview_archive`, `preview_delete`, `confirm_delete`.
 
 The CLI works from any directory after installation. Run these commands in a Codex terminal where `$env:CODEX_THREAD_ID` is available, or substitute the actual thread UUID:
 
@@ -90,6 +90,8 @@ The CLI works from any directory after installation. Run these commands in a Cod
 agent-bridge register-project --project "C:\work\myproj" --codex-thread $env:CODEX_THREAD_ID
 agent-bridge submit-task --new-session --project "C:\work\myproj" --codex-thread $env:CODEX_THREAD_ID --prompt "Review the changes" --effort high
 ```
+
+Inspect a registered project with `agent-bridge list-sessions --project <path> --json` and inspect a team with `agent-bridge get-task-team --project <path> --task <task_id> --json`. Use `cancel-task` for a team and `stop-session --session <id> --run-id <run_id>` for one run. Prefer reversible archiving. Before every deletion follow the preview instruction and ask the user to confirm the exact list. See the [management protocol](docs/bridge-protocol.md#session-management).
 
 The task prompt includes the result-submission command and receipt. Results and routing information are retained by the local service. See the [protocol](docs/bridge-protocol.md) for the HTTP API.
 

@@ -1,3 +1,6 @@
+import { operations, deletionRule } from "../shared/management.mjs";
+import { readLocalToken } from "../shared/auth.mjs";
+import { isLoopbackUrl, postJson } from "../shared/http.mjs";
 import path from "node:path";
 import { spawn } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -72,7 +75,13 @@ Manual-only commands (no Windows autostart):
   create-session     Create a new empty MultiTool chat in a registered project
   session-access     Get/set/clear the persistent default confirmation mode for future new sessions
   retry-notification Retry Codex result delivery for completed task with failed/deferred notification
+  ${Object.keys(operations).map(name => name.replaceAll("_", "-")).join("\n  ")}
   help               Show this help
+
+Session management uses --project <path> and --session <id> or --task <id>.
+stop-session requires --run-id. Previews and confirm-delete use --ids <id,id>.
+confirm-delete requires --token <preview token> --confirmed.
+${deletionRule}
 
 Options:
   --state-dir <path>  default %LOCALAPPDATA%/AgentBridge
@@ -136,6 +145,30 @@ export async function runCommand(argv, options = {}) {
   if (command === "help" || args.help) {
     printHelp();
     return commandResult(0, "");
+  }
+
+  const operation = command.replaceAll("-", "_");
+  if (Object.hasOwn(operations, operation)) {
+    try {
+      const url = new URL(args.url ?? process.env.AGENT_BRIDGE_URL ?? "http://127.0.0.1:47821");
+      if (!isLoopbackUrl(url)) throw new Error("Loopback service required");
+      const token = readLocalToken({ stateDir, tokenFile: args["token-file"] });
+      const body = {
+        operation, project: args.project, task_id: args.task, session_id: args.session,
+        run_id: args["run-id"], ids: args.ids?.split(","), token: args.token,
+        confirmed: args.confirmed === true || args.confirmed === "true"
+      };
+      const response = await postJson(new URL("/management", url), body, {
+        headers: { Authorization: "Bearer " + token }, timeoutMs: 40000
+      });
+      const result = response.json;
+      io.stdout.write(JSON.stringify(result, null, 2) + "\n");
+      return commandResult(result.status === "cancelling" || result.remaining?.length ? 1 : 0, "");
+    } catch (error) {
+      const message = error.body?.error ?? error.message;
+      io.stderr.write((json ? JSON.stringify({ error: message }) : message) + "\n");
+      return commandResult(1, "");
+    }
   }
 
   if (!["start", "status", "stop", "daemon", ...Object.keys(delegated)].includes(command)) {

@@ -1,3 +1,5 @@
+import { manage } from "./team.mjs";
+import { managementCapability } from "../shared/management.mjs";
 import http from "node:http";
 import https from "node:https";
 import { createSseParser } from "../shared/sse.mjs";
@@ -271,6 +273,7 @@ export async function deliverEvent(client, event, { serviceUrl, logger = console
     const result = await client.session.promptAsync({
       path: { id: event.sessionID },
       body: {
+        ...(event.messageID && { messageID: event.messageID }),
         parts: [{ type: "text", text: event.text }],
         ...(effectiveModel ? { model: effectiveModel } : {}),
         ...(ultraMode ? { ultraMode: true } : {}),
@@ -534,13 +537,38 @@ export function createAgentBridge(input, options = {}, deps = {}) {
   const variant = configuredVariant ?? (model ? DEFAULT_EFFORT : null);
   const handler = createWakeHandler({ client: input.client, directory: input.directory, serviceUrl, logger, authToken, getToken, model, variant });
   const sessionHandler = createSessionCreateHandler({ client: input.client, directory: input.directory, serviceUrl, logger, authToken, getToken });
+  const waiting = new Map();
+  const requests = new Map();
+  let actions = Promise.resolve();
+  async function handleManagement(event) {
+    if (normalizeDirectory(event.directory) !== normalizeDirectory(input.directory) ||
+        requests.has(event.id) || Date.now() >= event.expires) return;
+    requests.set(event.id, event.expires);
+    for (const [id, expires] of requests) if (expires < Date.now()) requests.delete(id);
+    const headers = { Authorization: "Bearer " + getToken(), "X-Delivery-Token": event.deliveryToken };
+    const respond = body => postJson(new URL("/management/" + event.id, serviceUrl), body, { headers, timeoutMs: 5000 });
+    await respond({ claim: true });
+    if (Date.now() >= event.expires) return;
+    let result;
+    try {
+      result = await manage(input.client, input.directory, { ...event.request, expires: event.expires }, waiting);
+    } catch (error) {
+      return respond({ error: error.message?.startsWith("Unsupported SDK") ? error.message :
+        "MultiTool operation failed or session missing. Check project, SDK and current state before retrying." });
+    }
+    await respond({ result });
+  }
   const subscription = subscribeToEvents({
     serviceUrl,
     authToken,
     getToken,
-    capabilities: [SESSION_ACCESS_CAPABILITY],
+    capabilities: [SESSION_ACCESS_CAPABILITY, managementCapability],
     directory: input.directory ?? input.worktree ?? null,
     onEvent: (payload, message) => {
+      if (payload?.type === "session.manage") {
+        actions = actions.catch(() => {}).then(() => handleManagement(payload));
+        return actions;
+      }
       if (payload?.type === "session.create") return sessionHandler.handleEvent(payload);
 
       return handler.handleEvent(payload, message);
@@ -562,7 +590,21 @@ export function createAgentBridge(input, options = {}, deps = {}) {
   const hooks = {
     event(payload) {
       const type = payload?.event?.type;
+      const properties = payload?.event?.properties;
+      const id = properties?.sessionID;
+      if (id && ["permission.asked", "question.asked"].includes(type)) {
+        waiting.set(id, type.split(".")[0]);
+      }
+      if (id && ["permission.replied", "question.replied", "question.rejected", "session.deleted"].includes(type)) {
+        waiting.delete(id);
+      }
 
+      if (id && ["permission.asked", "question.asked", "permission.replied", "question.replied", "question.rejected"].includes(type)
+          && subscription.isConnected()) {
+        postJson(new URL("/session-signal", serviceUrl), { project: input.directory, sessionID: id }, {
+          headers: { Authorization: "Bearer " + getToken() }, timeoutMs: 15000
+        }).catch(() => logWarn(logger, "[agent-bridge] Could not reconcile waiting state"));
+      }
       if (type === "server.instance.disposed" || type === "global.disposed") stop();
     }
   };
