@@ -245,7 +245,7 @@ function compactSessionResult(created) {
 export function createBridgeMcpServer() {
   const server = new McpServer({
     name: "agent-bridge",
-    version: "0.2.0",
+    version: "0.3.0",
     instructions: [
       "agent-bridge guidance shown at connect time:",
       "- Never print tokens, receipts, keys or file contents that contain them.",
