@@ -553,8 +553,14 @@ export function createAgentBridge(input, options = {}, deps = {}) {
     try {
       result = await manage(input.client, input.directory, { ...event.request, expires: event.expires }, waiting);
     } catch (error) {
-      return respond({ error: error.message?.startsWith("Unsupported SDK") ? error.message :
+      return respond({ error: error.message === "No pending question" || error.message?.startsWith("Unsupported SDK") ? error.message :
         "MultiTool operation failed or session missing. Check project, SDK and current state before retrying." });
+    }
+    // A verified reply removes the question at the SDK level; drop the
+    // optimistic waiting hint so the session is not reported as waiting on
+    // the answered question. The host's question.replied hook stays idempotent.
+    if (result?.replied === true && typeof result.sessionID === "string" && result.sessionID) {
+      waiting.delete(result.sessionID);
     }
     await respond({ result });
   }
@@ -599,9 +605,9 @@ export function createAgentBridge(input, options = {}, deps = {}) {
         waiting.delete(id);
       }
 
-      if (id && ["permission.asked", "question.asked", "permission.replied", "question.replied", "question.rejected"].includes(type)
+      if (id && ["session.idle", "permission.asked", "question.asked", "permission.replied", "question.replied", "question.rejected"].includes(type)
           && subscription.isConnected()) {
-        postJson(new URL("/session-signal", serviceUrl), { project: input.directory, sessionID: id }, {
+        postJson(new URL("/session-signal", serviceUrl), { project: input.directory, sessionID: id, idle: type === "session.idle" }, {
           headers: { Authorization: "Bearer " + getToken() }, timeoutMs: 15000
         }).catch(() => logWarn(logger, "[agent-bridge] Could not reconcile waiting state"));
       }

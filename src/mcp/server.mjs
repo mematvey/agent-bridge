@@ -17,20 +17,22 @@ import {
   ACCESS_MODES,
   DEFAULT_ACCESS_MODE,
   accessModeToChatSecurityLevel,
+  clearMandatoryAllowAll,
   clearSessionAccessSetting,
   describeSessionAccess,
+  readMandatoryAllowAll,
   readSessionAccessSetting,
   resolveSessionAccessDir,
+  sessionAccessFile,
+  writeMandatoryAllowAll,
   writeSessionAccessSetting
 } from "../shared/session-access.mjs";
+import { rmSync } from "node:fs";
 import { createSession } from "../cli/create-session.mjs";
+import { TASK_ID_RE, SESSION_ID_RE, MAX_WAIT_MS, MAX_RESULT_CHARS, buildHelpReference } from "../cli/help-reference.mjs";
 
 export const DEFAULT_SERVICE_URL = "http://127.0.0.1:47821";
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
-const TASK_ID_RE = /^task_[A-Za-z0-9_-]+$/;
-const SESSION_ID_RE = /^ses_[A-Za-z0-9_-]+$/;
-const MAX_RESULT_CHARS = 4000;
-const MAX_WAIT_MS = 60000;
 
 function stateDir() {
   return resolveStateDir();
@@ -243,7 +245,17 @@ function compactSessionResult(created) {
 export function createBridgeMcpServer() {
   const server = new McpServer({
     name: "agent-bridge",
-    version: "0.2.0"
+    version: "0.2.0",
+    instructions: [
+      "agent-bridge guidance shown at connect time:",
+      "- Never print tokens, receipts, keys or file contents that contain them.",
+      "- Resolve routine technical questions within the assigned scope using get_task_question and reply_task_question. Ask the user for permissions or destructive actions.",
+      "- For Git worktrees deliver through the original project and restrict each executor to the assigned absolute cwd and files.",
+      "- Session management: preview → explicit user confirmation → confirm_delete (fresh preview, same IDs, token, confirmed=true; general approval or agent permission does not count).",
+      "- allow-all is an explicit full-access grant for a NEW session only (chatSecurityLevel=permissive); existing sessions are never modified. With mandatory_allow_all enabled, omitted mode resolves to allow-all and explicit normal is refused.",
+      "- Never start or stop the bridge. If the bridge is offline, stop and wait — the user can start it manually with `agent-bridge start`.",
+      "- Do not change MultiTool settings, opencode.json or global permissions."
+    ].join("\n")
   });
 
   for (const [operation, description] of Object.entries(operations)) {
@@ -252,6 +264,17 @@ export function createBridgeMcpServer() {
     else if (operation === "get_task_team") {
       inputSchema.task_id = z.string().regex(TASK_ID_RE).optional();
       inputSchema.session_id = z.string().regex(SESSION_ID_RE).optional();
+    } else if (operation === "get_task_question") {
+      inputSchema.task_id = z.string().regex(TASK_ID_RE);
+      inputSchema.session_id = z.string().regex(SESSION_ID_RE).optional();
+    } else if (operation === "reply_task_question") {
+      inputSchema.task_id = z.string().regex(TASK_ID_RE);
+      inputSchema.session_id = z.string().regex(SESSION_ID_RE).optional();
+      inputSchema.request_id = z.string().min(1);
+      inputSchema.answers = z
+        .array(z.array(z.string().max(500)).min(1))
+        .min(1)
+        .max(50);
     } else if (operation.startsWith("preview_") || operation === "confirm_delete") {
       inputSchema.ids = z.array(z.string().regex(SESSION_ID_RE)).min(1).max(100);
     } else if (operation !== "list_sessions") inputSchema.session_id = z.string().regex(SESSION_ID_RE);
@@ -750,6 +773,10 @@ export function createBridgeMcpServer() {
           updated_at: described.updatedAt,
           effective_mode: described.mode,
           chat_security_level: accessModeToChatSecurityLevel(described.mode) ?? null,
+          mandatory_allow_all:
+            typeof described.mandatoryAllowAll === "boolean"
+              ? described.mandatoryAllowAll
+              : readMandatoryAllowAll(resolveSessionAccessDir()),
           priority: "explicit per-call access_mode > persistent default > normal",
           existing_sessions: "not modified; explicit access_mode=allow-all is refused for an existing session"
         });
@@ -764,35 +791,43 @@ export function createBridgeMcpServer() {
     {
       title: "Set persistent session access default",
       description:
-        "Set the persistent agent-bridge confirmation mode for FUTURE new MultiTool sessions only. mode=allow-all sets explicit full access (MultiTool chatSecurityLevel=permissive for newly created sessions); mode=normal clears the override and restores the normal default. Does not change MultiTool settings, opencode.json, global permissions, or existing sessions.",
+        "Set the persistent agent-bridge confirmation mode for FUTURE new MultiTool sessions only. mode=allow-all sets explicit full access (MultiTool chatSecurityLevel=permissive for newly created sessions); mode=normal clears the override and restores the normal default. Does not change MultiTool settings, opencode.json, global permissions, or existing sessions. mandatory_allow_all (optional): when provided, the mandatory allow-all flag is applied explicitly (true = new normal-mode sessions are refused; false = flag cleared); when omitted the flag is left unchanged.",
       inputSchema: {
-        mode: z.enum(ACCESS_MODES).describe("normal (clear override) | allow-all (permissive for future new sessions)")
+        mode: z.enum(ACCESS_MODES).describe("normal (clear override) | allow-all (permissive for future new sessions)"),
+        mandatory_allow_all: z
+          .boolean()
+          .optional()
+          .describe("Optional: apply the mandatory allow-all flag explicitly (true = new normal-mode sessions are refused; false = flag cleared). Omit to leave the flag unchanged.")
       }
     },
     async (args) => {
       try {
         const dir = resolveSessionAccessDir();
         if (args.mode === DEFAULT_ACCESS_MODE) {
-          clearSessionAccessSetting(dir);
-          return jsonResult({
-            ok: true,
-            mode: DEFAULT_ACCESS_MODE,
-            persistent: false,
-            updated_at: null,
-            effective_mode: DEFAULT_ACCESS_MODE,
-            chat_security_level: null
-          });
+          clearSessionAccessSetting(dir); // clears the mode only; the mandatory flag is preserved
+        } else {
+          writeSessionAccessSetting(dir, args.mode); // writes the mode only; the mandatory flag is preserved
         }
 
-        const written = writeSessionAccessSetting(dir, args.mode);
+        if (args.mandatory_allow_all !== undefined) {
+          if (args.mandatory_allow_all === true) {
+            writeMandatoryAllowAll(dir, true);
+          } else {
+            clearMandatoryAllowAll(dir);
+          }
+        }
+
+        const setting = readSessionAccessSetting(dir);
 
         return jsonResult({
           ok: true,
-          mode: written.mode,
-          persistent: true,
-          updated_at: written.updatedAt,
-          effective_mode: written.mode,
-          chat_security_level: accessModeToChatSecurityLevel(written.mode) ?? null
+          mode: setting.mode,
+          persistent: setting.persistent,
+          updated_at: setting.updatedAt ?? null,
+          effective_mode: setting.mode,
+          chat_security_level: accessModeToChatSecurityLevel(setting.mode) ?? null,
+          mandatory_allow_all:
+            typeof setting.mandatoryAllowAll === "boolean" ? setting.mandatoryAllowAll : readMandatoryAllowAll(dir)
         });
       } catch (error) {
         return errorResult(error);
@@ -810,17 +845,53 @@ export function createBridgeMcpServer() {
     },
     async () => {
       try {
-        const cleared = clearSessionAccessSetting(resolveSessionAccessDir());
+        const dir = resolveSessionAccessDir();
+        const before = readSessionAccessSetting(dir);
+        clearSessionAccessSetting(dir);
+
+        if (before.mandatoryAllowAll === true) {
+          // Keep the flag reset through the shared helper, then back to the built-in
+          // default state (file absent == defaults).
+          clearMandatoryAllowAll(dir);
+          try {
+            const file = sessionAccessFile(dir);
+            const now = readSessionAccessSetting(dir);
+            if (now.mode === DEFAULT_ACCESS_MODE && now.mandatoryAllowAll === false) {
+              rmSync(file, { force: true });
+            }
+          } catch {
+            // If removal is not possible, the flag was still cleared (false).
+          }
+        }
 
         return jsonResult({
           ok: true,
-          mode: cleared.mode,
+          mode: DEFAULT_ACCESS_MODE,
           persistent: false,
           cleared: true,
           updated_at: null,
           effective_mode: DEFAULT_ACCESS_MODE,
-          chat_security_level: null
+          chat_security_level: null,
+          mandatory_allow_all: false
         });
+      } catch (error) {
+        return errorResult(error);
+      }
+    }
+  );
+
+  server.registerTool(
+    "bridge_help",
+    {
+      title: "Bridge help reference",
+      description:
+        "Return the agent-bridge help reference (справочник): every CLI command, every MCP tool with its parameters (defaults, limits, examples), session-management confirmation rules, and the EFFECTIVE access mode (normal | allow-all) plus the mandatory flag. Reads local state only; never prints tokens, receipts, keys or file contents that contain them.",
+      inputSchema: {}
+    },
+    async () => {
+      try {
+        const text = buildHelpReference({ stateDir: stateDir() });
+        return { content: [{ type: "text", text }] };
       } catch (error) {
         return errorResult(error);
       }
