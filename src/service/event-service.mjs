@@ -16,7 +16,7 @@ import {
   SESSION_ACCESS_CAPABILITY,
   accessModeToChatSecurityLevel,
   isValidAccessMode,
-  resolveSessionAccess
+  resolveNewSessionAccess
 } from "../shared/session-access.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
@@ -519,11 +519,19 @@ export function createEventService(options = {}) {
   const management = createManagement({
     tasks, getTask, append: appendTaskRecord, connected: project => connectedPlugins(normalizeDirectory(project)),
     send: sendEventToSubscriber, stateDir, fail: message => new HttpError(409, message),
+    async recover(task, result) {
+      if (closed || task.result || task.status !== "accepted" || typeof result !== "string" ||
+          !result.trim() || result.includes(task.resultReceipt)) return;
+      await submitResult(task.id, { status: "uncertain", result,
+        error: "Recovered final assistant response for the original turn. Execution outcome requires verification." },
+        { receipt: task.resultReceipt });
+    },
     notify(task, block) {
       if (closed || !codexAdapter?.enabled || !task.codexThread) return;
       const payload = {
         type: "agent-bridge-blocked", taskId: task.id, project: task.project,
-        targetSession: block.id, waiting: block.waiting, thread: task.codexThread
+        targetSession: block.id, waiting: block.waiting, thread: task.codexThread,
+        requestID: block.requestID ?? null
       };
       Promise.resolve().then(() => {
         if (!closed && !task.result && task.status !== "cancelled" && task.status !== "cancelling" && task.blocks?.includes(block)) {
@@ -965,7 +973,7 @@ export function createEventService(options = {}) {
     const directoryKey = sessionDirKey(validated.project);
     let access;
     try {
-      access = resolveSessionAccess({ requestedMode: validated.accessMode, stateDir });
+      access = resolveNewSessionAccess({ requestedMode: validated.accessMode, stateDir });
     } catch (error) {
       throw new HttpError(409, error instanceof Error ? error.message : String(error));
     }
@@ -1211,6 +1219,16 @@ export function createEventService(options = {}) {
         const existing = tasks.get(existingId);
         if (existing) return { task: existing, reused: true };
       }
+    }
+    if (validated.newSession === true) {
+      let access;
+      try {
+        access = resolveNewSessionAccess({ requestedMode: validated.accessMode, stateDir });
+      } catch (error) {
+        throw new HttpError(409, error instanceof Error ? error.message : String(error));
+      }
+      // Persist the resolved mode so the task and its fresh session agree.
+      validated.accessMode = access.mode;
     }
     if (management.locked(validated.project) || activeTasksInDirectory(validated.project).some(t =>
       t.status === "cancelling")) {
@@ -1760,7 +1778,7 @@ export function createEventService(options = {}) {
     res.write(formatSseEvent({ event: "ready", data: { type: "ready", seq: currentSeq, createdAt: new Date().toISOString() } }));
     subscribers.add(subscriber);
     if (subscriber.normalizedDirectory && subscriber.capabilities.has(managementCapability)) {
-      management.reconcile(subscriber.normalizedDirectory)
+      management.reconcile(subscriber.normalizedDirectory, undefined, true)
         .then((report) => {
           if (report.errors.length) logger.warn?.(`[event-service] reconcile could not verify: ${report.errors.map(e => e.task_id).join(", ")}`);
         })
@@ -1804,7 +1822,7 @@ export function createEventService(options = {}) {
           throw new HttpError(400, "Invalid session signal");
         }
         try {
-          const report = await management.reconcile(input.project, input.sessionID);
+          const report = await management.reconcile(input.project, input.sessionID, input.idle === true);
           if (report.errors.length) logger.warn?.(`[event-service] session-signal reconcile errors: ${report.errors.map(e => e.task_id).join(", ")}`);
         } catch (error) {
           logger.warn?.(`[event-service] session-signal reconcile unavailable: ${error?.message ?? String(error)}`);

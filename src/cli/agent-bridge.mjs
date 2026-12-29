@@ -15,6 +15,7 @@ import {
   readCodexDaemonState,
   formatDaemonStatus
 } from "../manager/codex-daemon.mjs";
+import { buildHelpReference } from "./help-reference.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 const SUPERVISOR_PATH = path.join(ROOT, "src", "manager", "supervisor.mjs");
@@ -55,28 +56,12 @@ function parseArgs(argv) {
   return args;
 }
 
-function printHelp() {
+function printHelp(options = {}) {
   console.log(`Usage: agent-bridge <command> [options]
 
 Manual-only commands (no Windows autostart):
   start              Confirm as physical user, spawn detached hidden supervisor
-  status             Show supervisor/child/daemon lifecycle status and health
   stop               Confirm as physical user, stop own supervisor and owned daemon cooperatively
-  daemon start       Start Codex daemon (Desktop open: follows Desktop close; Desktop closed: manual until bridge stop or next Desktop open/close)
-  daemon stop        Stop verified Codex daemon for this CODEX_HOME + helper cleanup
-  daemon recover     Retry verified helper cleanup from persisted pending cleanup state
-  daemon status      Show Codex daemon lifecycle status (human or --json)
-  register           Register project/session/thread route
-  register-project   Register project-only route (project + codex-thread, no session yet)
-  list | routes      List routes (no secrets)
-  credentials        Manage per-agent Paperclip credentials (set/list/remove, redacted)
-  submit-result      Submit task result (alias: submit) from any cwd
-  submit-task        Submit a new task to MultiTool (--new-session creates a fresh session first)
-  create-session     Create a new empty MultiTool chat in a registered project
-  session-access     Get/set/clear the persistent default confirmation mode for future new sessions
-  retry-notification Retry Codex result delivery for completed task with failed/deferred notification
-  ${Object.keys(operations).map(name => name.replaceAll("_", "-")).join("\n  ")}
-  help               Show this help
 
 Session management uses --project <path> and --session <id> or --task <id>.
 stop-session requires --run-id. Previews and confirm-delete use --ids <id,id>.
@@ -86,7 +71,9 @@ ${deletionRule}
 Options:
   --state-dir <path>  default %LOCALAPPDATA%/AgentBridge
   --json              machine-readable output
-  --non-interactive   force deny for confirm-required actions (even on TTY)`);
+  --non-interactive   force deny for confirm-required actions (even on TTY)
+
+${buildHelpReference({ stateDir: options.stateDir })}`);
 }
 
 function commandResult(code, message, extra = {}) {
@@ -107,6 +94,20 @@ function tailFile(file, maxChars = 2000) {
   } catch {
     return "";
   }
+}
+
+function parseAnswersFlag(value) {
+  if (value === undefined || value === null || value === "") return undefined;
+  if (Array.isArray(value)) return value;
+  if (typeof value !== "string") throw new Error("--answers must be a JSON string of string[][], e.g. '[[\"yes\"],[\"no\"]]'");
+  let parsed;
+  try {
+    parsed = JSON.parse(value);
+  } catch {
+    throw new Error("--answers must be a JSON string of string[][], e.g. '[[\"yes\"],[\"no\"]]'");
+  }
+  if (!Array.isArray(parsed)) throw new Error("--answers must be a JSON string of string[][], e.g. '[[\"yes\"],[\"no\"]]'");
+  return parsed;
 }
 
 export async function runCommand(argv, options = {}) {
@@ -143,7 +144,7 @@ export async function runCommand(argv, options = {}) {
   };
 
   if (command === "help" || args.help) {
-    printHelp();
+    printHelp({ stateDir });
     return commandResult(0, "");
   }
 
@@ -156,6 +157,8 @@ export async function runCommand(argv, options = {}) {
       const body = {
         operation, project: args.project, task_id: args.task, session_id: args.session,
         run_id: args["run-id"], ids: args.ids?.split(","), token: args.token,
+        request_id: args["request-id"],
+        answers: parseAnswersFlag(args.answers),
         confirmed: args.confirmed === true || args.confirmed === "true"
       };
       const response = await postJson(new URL("/management", url), body, {

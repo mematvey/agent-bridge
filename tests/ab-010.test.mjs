@@ -371,6 +371,7 @@ test("MCP server handshake, tool schemas, register/list, create_session, submit_
     const names = tools.tools.map((tool) => tool.name).sort();
     assert.deepEqual(names, [
       "archive_session",
+      "bridge_help",
       "cancel_task",
       "clear_session_access_default",
       "confirm_delete",
@@ -379,6 +380,7 @@ test("MCP server handshake, tool schemas, register/list, create_session, submit_
       "get_session",
       "get_session_access_default",
       "get_task",
+      "get_task_question",
       "get_task_team",
       "list_projects",
       "list_routes",
@@ -386,6 +388,7 @@ test("MCP server handshake, tool schemas, register/list, create_session, submit_
       "preview_archive",
       "preview_delete",
       "register_project",
+      "reply_task_question",
       "restore_session",
       "retry_notification",
       "set_session_access_default",

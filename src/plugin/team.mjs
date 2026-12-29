@@ -42,6 +42,112 @@ export async function manage(client, directory, request, waiting = new Map()) {
     return info;
   }
 
+  // --- Pending task question (get_task_question / reply_task_question) ---
+  // The new ops stay bounded to one exact session and to no messages history.
+  // Freshness of the run is checked against the exact session only: the latest
+  // user message must be run.messageID. No decisions, no history attestation.
+
+  const questionText = (ask) => {
+    const text = typeof ask?.text === "string" ? ask.text
+      : typeof ask?.question === "string" ? ask.question : "";
+    return text.length > 2000 ? text.slice(0, 1999) + "…" : text;
+  };
+
+  const questionOptions = (ask) => {
+    const raw = Array.isArray(ask?.options) ? ask.options : [];
+    const options = [];
+    for (const option of raw) {
+      let text = "";
+      if (typeof option === "string") text = option;
+      else if (option && typeof option === "object") {
+        if (typeof option.label === "string") text = option.label;
+        else if (typeof option.value === "string") text = option.value;
+        else if (typeof option.text === "string") text = option.text;
+      }
+      if (!text) continue;
+      options.push(text.length > 200 ? text.slice(0, 200) : text);
+      if (options.length >= 10) break;
+    }
+    return options;
+  };
+
+  const questionAnswers = (answers) => {
+    if (!Array.isArray(answers) || !answers.length) return false;
+    if (answers.length > 50) return false;
+    let cells = 0;
+    for (const row of answers) {
+      if (!Array.isArray(row) || row.length === 0) return false;
+      for (const cell of row) {
+        if (typeof cell !== "string" || cell.length > 500) return false;
+        cells += 1;
+      }
+    }
+    return cells <= 200;
+  };
+
+  async function pendingQuestions() {
+    const asks = client.question?.list
+      ? await sdk(client.question, "list", { query })
+      : await sdk(client._client, "get", { query, url: "/question" });
+    if (!Array.isArray(asks)) throw new Error("Invalid pending requests");
+    return asks;
+  }
+
+  async function runIsCurrent(sessionID) {
+    if (run === undefined) return false;
+    if (!run || typeof run.messageID !== "string" || !run.messageID || !Number.isFinite(run.startedAt)) return false;
+    let data;
+    try {
+      data = await call("messages", sessionID, null, { limit: 501 });
+    } catch {
+      return false;
+    }
+    if (!Array.isArray(data) || data.length > 500) return false;
+    const messages = new Map(data.map(item => [item?.info?.id, item]));
+    const user = [...messages.values()].filter(item => item?.info?.role === "user").at(-1)?.info;
+    return user?.id === run.messageID;
+  }
+
+  async function handleTaskQuestion() {
+    const sessionID = ids?.[0];
+    if (typeof sessionID !== "string" || !sessionID) throw new Error("Exact session ID required");
+    const taskRequestID = request.requestID !== undefined ? request.requestID : null;
+    if (taskRequestID !== null && typeof taskRequestID !== "string") throw new Error("Invalid requestID");
+    const isReply = op === "reply_task_question";
+    if (isReply && !taskRequestID) throw new Error("requestID required for reply_task_question");
+    checkDeadline();
+    await get(sessionID);
+    if (!(await runIsCurrent(sessionID))) throw new Error("run not current");
+    if (isReply && !questionAnswers(request.answers)) throw new Error("Invalid answers");
+    const asks = await pendingQuestions();
+    const pending = asks.filter(ask => ask && ask.sessionID === sessionID);
+    const match = taskRequestID ? pending.filter(ask => ask.id === taskRequestID).at(-1) : pending.at(-1);
+    if (!match || typeof match.id !== "string" || !match.id) throw new Error("No pending question");
+    if (match.async || !/^[-A-Za-z0-9_]+$/.test(match.id)) throw new Error("Unsupported question");
+    const rows = Array.isArray(match.questions) ? match.questions : [match];
+    if (!rows.length || rows.length > 50) throw new Error("Invalid question count");
+    const questions = rows.map(row => ({
+      text: questionText(row), options: questionOptions(row), multiple: row.multiple === true, custom: row.custom !== false
+    }));
+    if (questions.some(q => !q.text)) throw new Error("Invalid question");
+    if (!isReply) {
+      return { requestID: match.id, sessionID, text: questions[0].text, options: questions[0].options, questions };
+    }
+    const answers = request.answers;
+    if (answers.length !== questions.length || answers.some((row, i) =>
+      (!questions[i].multiple && row.length > 1) || row.some(cell => !cell.trim() ||
+        (!questions[i].custom && !questions[i].options.includes(cell))))) throw new Error("Invalid answers");
+    checkDeadline();
+    if (client.question?.reply) {
+      await sdk(client.question, "reply", { path: { requestID: match.id }, body: { answers }, query });
+    } else {
+      await sdk(client._client, "post", { url: "/question/{requestID}/reply", path: { requestID: match.id }, body: { answers }, query });
+    }
+    const remaining = (await pendingQuestions()).filter(ask => ask && ask.sessionID === sessionID && ask.id === taskRequestID);
+    if (remaining.length) throw new Error("Reply not confirmed");
+    return { requestID: taskRequestID, sessionID, replied: true };
+  }
+
   async function snapshot() {
     const tree = ["team", "stop", "delete"].includes(op) && !request.single;
     const roots = op === "list" ? await call("list", null, null, { limit: limit + 1, includeArchived: true }) : await Promise.all(ids.map(get));
@@ -160,6 +266,28 @@ export async function manage(client, directory, request, waiting = new Map()) {
         ? null : Math.max(0, members.length - 1),
       tokens: totals, elapsedMs: members[0]?.elapsedMs ?? null };
   }
+
+  if (op === "recover_result") {
+    const id = ids[0];
+    await get(id);
+    const history = await call("messages", id, null, { limit: 501 });
+    if (!Array.isArray(history) || history.length > 500 || !run?.messageID) return { recovered: false };
+    const index = history.findIndex(item => item.info?.role === "user" && item.info.id === run.messageID);
+    if (index < 0) return { recovered: false };
+    const turn = history.slice(index + 1);
+    const next = turn.findIndex(item => item.info?.role === "user");
+    const replies = (next < 0 ? turn : turn.slice(0, next)).filter(item =>
+      item.info?.role === "assistant" && item.info.parentID === run.messageID);
+    const final = replies.at(-1);
+    if (!final?.info.time?.completed || final.info.error || final.info.finish !== "stop") return { recovered: false };
+    const parts = (final.parts ?? []).filter(part => part.type === "text" && !part.synthetic && !part.ignored);
+    const text = parts.map(part => part.text).join("\n").trim();
+    if (!text || /(?:--receipt|authorization\s*:|bearer\s+|(?:token|secret|password)\s*[:=])/i.test(text)) {
+      return { recovered: false };
+    }
+    return { recovered: true, messageID: run.messageID, result: text.slice(0, 4000) };
+  }
+  if (op === "get_task_question" || op === "reply_task_question") return handleTaskQuestion();
 
   const before = await snapshot();
   if (!["stop", "archive", "restore", "delete"].includes(op)) return before;
