@@ -2,7 +2,19 @@
 
 All notable changes to Agent Bridge are documented in this file. The format follows the spirit of [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); release dates are added only when a release is published.
 
-## [0.2.0] - Unreleased
+## [0.3.0] - Unreleased
+
+### Added
+
+- Shared CLI and MCP command reference, connection guidance and updated Codex instructions for worktrees.
+- Optional mandatory allow-all policy for new sessions.
+- Read and answer pending technical questions for a verified task through CLI and MCP.
+
+### Fixed
+
+- Recover the original turn's final answer on idle or reconnect when the explicit report is missing. Mark the recovered report as uncertain for review.
+
+## [0.2.0] - 2026-12-28
 
 ### Added
 
