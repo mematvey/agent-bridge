@@ -10,8 +10,42 @@ const terminal = task => task.result || task.status === "cancelled";
 const idle = session => session.status === "idle" && !session.waiting;
 const stopped = (tree, task) => tree.complete && tree.sessions.every(idle) &&
   tree.sessions.some(s => s.id === task.targetSession && s.currentRun);
+const TASK_QUESTION_OPS = new Set(["get_task_question", "reply_task_question"]);
+const MAX_QUESTION_ROWS = 50;
+const MAX_QUESTION_CELLS = 200;
+const MAX_QUESTION_CELL_CHARS = 500;
 
-export function createManagement({ tasks, getTask, append, connected, send, stateDir, fail, settle, notify }) {
+function readTaskQuestion(response) {
+  if (!response || typeof response !== "object" || Array.isArray(response)) return null;
+  const entry = Array.isArray(response.sessions) ? response.sessions[0] : response;
+  if (!entry || typeof entry !== "object" || Array.isArray(entry)) return null;
+  const pick = (...values) => {
+    for (const value of values) {
+      if (typeof value === "string" && value.trim()) return value.trim();
+    }
+    return null;
+  };
+  const requestId = pick(entry.request_id, entry.requestID, entry.requestId, response.request_id, response.requestID, response.requestId);
+  const waiting = typeof entry.waiting === "string" ? entry.waiting : (typeof response.waiting === "string" ? response.waiting : null);
+  const text = pick(entry.text, entry.question, response.text, response.question);
+  const options = entry.options ?? entry.choices ?? (Array.isArray(response.options) ? response.options : undefined);
+  return { requestId, waiting, text, options };
+}
+
+function isValidAnswers(answers) {
+  if (!Array.isArray(answers) || !answers.length || answers.length > MAX_QUESTION_ROWS) return false;
+  let cells = 0;
+  for (const row of answers) {
+    if (!Array.isArray(row) || row.length === 0) return false;
+    for (const cell of row) {
+      if (typeof cell !== "string" || cell.length > MAX_QUESTION_CELL_CHARS) return false;
+      cells += 1;
+    }
+  }
+  return cells <= MAX_QUESTION_CELLS;
+}
+
+export function createManagement({ tasks, getTask, append, connected, send, stateDir, fail, settle, notify, recover }) {
   const requests = new Map();
   const previews = new Map();
   const locks = new Set();
@@ -55,15 +89,22 @@ export function createManagement({ tasks, getTask, append, connected, send, stat
   async function execute(input) {
     const { operation, task_id, session_id, project, run_id } = input;
     if (typeof operation !== "string" || !Object.hasOwn(operations, operation)) throw fail("Unknown management operation");
+    const isTaskQuestionOp = TASK_QUESTION_OPS.has(operation);
     const task = task_id ? getTask(task_id) : null;
     if (typeof project !== "string" || !project.trim()) throw fail("Project required");
-    if (task && !["cancel_task", "get_task_team"].includes(operation)) throw fail("Unexpected task_id");
+    if (task && !["cancel_task", "get_task_team", "get_task_question", "reply_task_question"].includes(operation)) throw fail("Unexpected task_id");
     if (operation === "cancel_task" && !task) throw fail("task_id required");
-    if (task && session_id) throw fail("Choose one target");
+    if (isTaskQuestionOp && (!task_id || !task)) throw fail("task_id required");
+    if (isTaskQuestionOp && task && session_id && session_id !== task.targetSession) throw fail("Session mismatch");
+    if (!isTaskQuestionOp && task && session_id) throw fail("Choose one target");
     const key = normalizeKeyDirectory(project);
     const routes = () => loadRoutes({ stateDir }).routes;
     if (!key || !routes().some(r => sameDirectory(r.project, key)) || (task && !sameDirectory(task.project, key))) {
       throw fail("Project is not registered or task belongs to another project");
+    }
+    if (isTaskQuestionOp) {
+      if (terminal(task)) throw fail("Task is terminal");
+      if (!task.messageID) throw fail("Run unverified");
     }
     const batch = ["preview_archive", "preview_delete", "confirm_delete"].includes(operation);
     const ids = batch ? input.ids : operation === "list_sessions" ? [] : [task?.targetSession ?? session_id];
@@ -114,6 +155,47 @@ export function createManagement({ tasks, getTask, append, connected, send, stat
         const result = await inspect("team");
         return { ...result, ...(task && { task_id, task_status: task.status, runVerified: result.sessions[0]?.currentRun === true }) };
       }
+      if (operation === "get_task_question") {
+        const session = task.targetSession;
+        const result = await rpc(project, { op: "get_task_question", ids: [session], run });
+        const question = readTaskQuestion(result);
+        if (!question || !question.requestId || !question.text || (question.waiting && question.waiting !== "question")) {
+          throw fail("No pending question");
+        }
+        return { ok: true, project: key, task_id: task.id, session_id: session, request_id: question.requestId, waiting: "question", text: question.text, options: question.options, questions: result.questions };
+      }
+      if (operation === "reply_task_question") {
+        const session = task.targetSession;
+        if (typeof input.request_id !== "string" || !input.request_id.trim()) throw fail("request_id required");
+        if (!isValidAnswers(input.answers)) throw fail("Invalid answers");
+        const requestId = input.request_id.trim();
+        let current = null;
+        try {
+          const result = await rpc(project, { op: "get_task_question", ids: [session], run });
+          current = readTaskQuestion(result);
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          // Infrastructure failures are not "question no longer current": they must surface.
+          if (message !== "No pending question") throw error;
+          return { ok: true, replied: false, stale: true, reason: "question no longer current" };
+        }
+        if (!current || !current.requestId) {
+          return { ok: true, replied: false, stale: true, reason: "question no longer current" };
+        }
+        if (current.requestId !== requestId) {
+          return { ok: true, replied: false, stale: true, reason: "question no longer current" };
+        }
+        if (current.waiting === "permission") throw fail("permission requests are never answered");
+        if (current.waiting !== null && current.waiting !== "question") {
+          return { ok: true, replied: false, stale: true, reason: "question no longer current" };
+        }
+        if (terminal(task) || task.status === "cancelling") throw fail("Task is no longer active");
+        const replyResult = await rpc(project, { op: "reply_task_question", ids: [session], requestID: requestId, answers: input.answers, run });
+        if (!replyResult || (replyResult.replied !== true && replyResult.replied !== "true")) {
+          throw fail("Reply not confirmed");
+        }
+        return { ok: true, project: key, task_id: task.id, session_id: session, request_id: requestId, replied: true };
+      }
       if (operation === "preview_archive") return inspect("get");
       if (operation === "archive_session" || operation === "restore_session") {
         ensureInactive(key, ids);
@@ -155,7 +237,7 @@ export function createManagement({ tasks, getTask, append, connected, send, stat
     }
   }
 
-  async function reconcile(project, sessionID) {
+  async function reconcile(project, sessionID, checkResult = false) {
     const key = normalizeKeyDirectory(project);
     const report = { checked: 0, errors: [] };
     for (const task of tasks.values()) {
@@ -163,6 +245,15 @@ export function createManagement({ tasks, getTask, append, connected, send, stat
       report.checked += 1;
       try {
         const run = { messageID: task.messageID, startedAt: Date.parse(task.createdAt) };
+        if (recover && checkResult && task.status === "accepted" && task.wakeDeliveryStatus === "delivered" &&
+            (!sessionID || sessionID === task.targetSession)) {
+          const result = await rpc(project, { op: "recover_result", ids: [task.targetSession], run });
+          if (terminal(task)) continue;
+          if (result.recovered && result.messageID === task.messageID && task.status === "accepted") {
+            await recover(task, result.result);
+            continue;
+          }
+        }
         const tree = await rpc(project, { op: "team", ids: [task.targetSession], run });
         if (terminal(task) || !tree.complete || !tree.sessions[0]?.currentRun) continue;
         if (task.status === "cancelling" && !locks.has(key) && task.wakeDeliveryStatus === "delivered" && stopped(tree, task)) {

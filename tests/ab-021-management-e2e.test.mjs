@@ -97,7 +97,17 @@ test("CLI and MCP use the same live HTTP/SSE contract with an isolated SDK", asy
   await waitFor(() => service.getTask(task.id).status === "cancelled");
   assert.deepEqual(messages, [task.messageID]);
   assert.deepEqual(fake.calls.abort, []);
-  assert.equal(service.createTask({ project, targetSession: "ses_b", prompt: "next" }).task.status, "queued");
+  const next = service.createTask({ project, targetSession: "ses_b", prompt: "next" }).task;
+  await waitFor(() => next.wakeDeliveryStatus === "delivered");
+  const reply = assistantMsg("msg_final", { parentID: next.messageID, parts: [{ type: "text", text: "Original report" }] });
+  reply.info.finish = "stop";
+  history.ses_b.push(userMsg(next.messageID), reply, userMsg("msg_followup"),
+    assistantMsg("msg_other", { parentID: "msg_followup", parts: [{ type: "text", text: "Private follow-up" }] }));
+  plugin.hooks.event({ event: { type: "session.idle", properties: { sessionID: "ses_b" } } });
+  await waitFor(() => next.result);
+  assert.equal(next.status, "uncertain");
+  assert.equal(next.result.result, "Original report");
+  assert.equal(service.getTask(task.id).status, "cancelled");
 });
 
 test("closing the service interrupts a pending availability check before Codex queueing", async () => {

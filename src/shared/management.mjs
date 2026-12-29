@@ -6,6 +6,8 @@ export const operations = {
   list_sessions: "List sessions in a registered project",
   get_session: "Inspect one session by session_id",
   get_task_team: "Inspect descendants by task_id or session_id",
+  get_task_question: "Get the current pending question for a verified task's session",
+  reply_task_question: "Reply to the current pending question for a verified task's session",
   cancel_task: "Cancel the current team by task_id and reconcile on retry",
   stop_session: "Stop one exact session by session_id and run_id",
   archive_session: "Archive one idle session by session_id",

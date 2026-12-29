@@ -49,6 +49,8 @@ Retries are accepted only for notification states `failed` and `deferred`. Retry
 | Symptom | Cause and resolution |
 |---|---|
 | Wrong Paperclip agent route or missing credentials | Run `agent-bridge credentials list` (redacted), then `agent-bridge credentials set ...`. Paperclip URLs and webhooks must be loopback; set `PAPERCLIP_HTTP_ADAPTER_PRIVATE_ENDPOINT_ALLOWLIST=http://127.0.0.1:47822` if Paperclip blocks private endpoints. |
+| `mandatory allow-all is enabled: mode=normal is refused for new sessions` (409) | New-session requests with `normal` are refused while the mandatory allow-all flag is on. Disable it with `agent-bridge session-access mandatory off`, or create the session with `mode=allow-all`. Existing sessions are not affected. |
+| `bridge_help` / `agent-bridge help` seem stale | They render from the live code; re-run the command and check `session-access.json` state. No tokens, receipts or secrets are ever printed. |
 | Duplicate tasks or session confusion | Each task should use its own idempotency key. Check `agent-bridge list` / `list_routes`. Do not hardcode a Codex thread for another chat. |
 | Tests fail after updating | Verify Node.js `>= 20`, then run `npm ci` and `npm test` in a clean temporary copy. Tests use temporary directories, but run them outside production config to be safe. Do not delete a live repository's `node_modules` to repair tests. |
 | Need more detail | See [`architecture.md`](architecture.md), [`bridge-protocol.md`](bridge-protocol.md), and the repository issue tracker. |
